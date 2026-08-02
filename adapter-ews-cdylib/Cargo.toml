@@ -1,5 +1,5 @@
 [package]
-name = "cal-adapter-ews-cdylib"
+name = "adapter-ews-cdylib"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,7 +13,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 plugin-sdk.workspace = true
-cal-adapter-ews-plugin = { path = "../cal-adapter-ews-plugin" }
+adapter-ews-plugin = { path = "../adapter-ews-plugin" }
 
 [lints]
 workspace = true

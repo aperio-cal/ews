@@ -1,5 +1,5 @@
 [package]
-name = "cal-adapter-ews-plugin"
+name = "adapter-ews-plugin"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,7 +13,7 @@ crate-type = ["rlib"]
 
 [dependencies]
 plugin-sdk.workspace = true
-cal-adapter-ews = { path = "../cal-adapter-ews" }
+adapter-ews = { path = "../adapter-ews" }
 cal-core.workspace = true
 
 serde.workspace = true

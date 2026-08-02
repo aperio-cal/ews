@@ -254,7 +254,7 @@ async fn get_gal_contacts(client: &EwsClient) -> EwsResult<Vec<Contact>> {
                         // for prefixes the directory has no entries
                         // for. Log at debug and move on.
                         tracing::debug!(
-                            target: "cal_adapter_ews::gal",
+                            target: "adapter_ews::gal",
                             %prefix,
                             ?err,
                             "ResolveNames prefix yielded no usable results",
@@ -264,7 +264,7 @@ async fn get_gal_contacts(client: &EwsClient) -> EwsResult<Vec<Contact>> {
                 };
                 let parsed = parse_resolve_names_response(&xml).unwrap_or_default();
                 tracing::debug!(
-                    target: "cal_adapter_ews::gal",
+                    target: "adapter_ews::gal",
                     %prefix,
                     returned = parsed.len(),
                     "ResolveNames prefix walked",
@@ -310,7 +310,7 @@ async fn get_gal_contacts(client: &EwsClient) -> EwsResult<Vec<Contact>> {
             .cmp(&b.display_name.to_lowercase())
     });
     tracing::debug!(
-        target: "cal_adapter_ews::gal",
+        target: "adapter_ews::gal",
         total = out.len(),
         "GAL enumeration complete",
     );
@@ -2679,7 +2679,7 @@ mod tests {
 
     #[test]
     fn parse_get_attachment_response_decodes_base64() {
-        // Real PNG bytes — same as the cal-adapter-local fixture
+        // Real PNG bytes — same as the adapter-local fixture
         // — round-tripped through base64 inside a minimal EWS
         // GetAttachmentResponse envelope.
         const PNG_1X1: &[u8] = &[

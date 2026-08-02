@@ -58,8 +58,8 @@ impl EwsClient {
     /// `check_for_fault` first, then to an operation-specific parser.
     ///
     /// Debug logging: both request and response bodies go out on
-    /// `tracing::debug!` under the `cal_adapter_ews::soap` target.
-    /// Enable with `RUST_LOG=cal_adapter_ews=debug` to see exactly
+    /// `tracing::debug!` under the `adapter_ews::soap` target.
+    /// Enable with `RUST_LOG=adapter_ews=debug` to see exactly
     /// what Exchange is being asked and what it sends back — useful
     /// when an event shows up in Outlook but not in Aperio.
     /// Bodies are truncated to 16 KiB per direction to keep the log
@@ -87,7 +87,7 @@ impl EwsClient {
     pub(crate) async fn post_soap_raw(&self, body: String) -> EwsResult<String> {
         let auth = basic_auth_header(&self.credentials)?;
         tracing::debug!(
-            target: "cal_adapter_ews::soap",
+            target: "adapter_ews::soap",
             endpoint = %self.endpoint,
             request = %truncate_for_log(&body),
             "EWS request",
@@ -108,7 +108,7 @@ impl EwsClient {
         let status = res.status();
         let text = res.text().await.unwrap_or_default();
         tracing::debug!(
-            target: "cal_adapter_ews::soap",
+            target: "adapter_ews::soap",
             status = %status.as_u16(),
             response = %truncate_for_log(&text),
             "EWS response",
@@ -232,7 +232,7 @@ pub async fn sync_events_delta(
     let items_before = state.items.len();
     let started = std::time::Instant::now();
     tracing::info!(
-        target: "cal_adapter_ews::sync",
+        target: "adapter_ews::sync",
         calendar = %calendar_id,
         cold_start,
         items_before,
@@ -318,7 +318,7 @@ pub async fn sync_events_delta(
         totals.1 += u;
         totals.2 += d;
         tracing::debug!(
-            target: "cal_adapter_ews::sync",
+            target: "adapter_ews::sync",
             calendar = %calendar_id,
             page,
             creates = c,
@@ -330,7 +330,7 @@ pub async fn sync_events_delta(
         state.sync_state = Some(result.new_sync_state);
         if result.includes_last {
             tracing::info!(
-                target: "cal_adapter_ews::sync",
+                target: "adapter_ews::sync",
                 calendar = %calendar_id,
                 cold_start,
                 pages = page,
@@ -455,7 +455,7 @@ async fn enrich_item_details(client: &EwsClient, state: &mut SyncedFolderState) 
     }
 
     tracing::info!(
-        target: "cal_adapter_ews::sync",
+        target: "adapter_ews::sync",
         items = to_enrich.len(),
         "GetItem fan-out for body + recurrence enrichment",
     );
@@ -497,7 +497,7 @@ async fn enrich_item_details(client: &EwsClient, state: &mut SyncedFolderState) 
                 cached.change_key = fresh.change_key;
             }
             tracing::debug!(
-                target: "cal_adapter_ews::sync",
+                target: "adapter_ews::sync",
                 item_id = %cached.item_id,
                 has_body = cached.body.is_some(),
                 has_recurrence = cached.recurrence.is_some(),
@@ -561,7 +561,7 @@ async fn enrich_occurrence_cancellations(
     }
 
     tracing::info!(
-        target: "cal_adapter_ews::sync",
+        target: "adapter_ews::sync",
         exceptions = exception_refs.len(),
         "GetItem fan-out for occurrence-exception cancelled-state",
     );

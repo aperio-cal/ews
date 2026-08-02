@@ -18,7 +18,7 @@
 
 use std::os::raw::{c_char, c_void};
 
-use cal_adapter_ews::{BasicCredentials, EwsAdapter};
+use adapter_ews::{BasicCredentials, EwsAdapter};
 use cal_core::adapter::{Capability, Credentials as CalCredentials};
 use cal_core::types::{AttendeeStatus, ContactPhoto, DateRange, NewContact, NewEvent, NewTask};
 use cal_core::{CalendarFeature, ContactsFeature, TasksFeature};
@@ -695,9 +695,8 @@ async fn plugin_discover(args_json: String) -> Result<Vec<u8>, String> {
     if password.is_empty() {
         return Err("password must not be empty".to_string());
     }
-    let http =
-        cal_adapter_ews::discover_client().map_err(|e| format!("build discover client: {e}"))?;
-    let endpoints = cal_adapter_ews::discover(email, password, &http)
+    let http = adapter_ews::discover_client().map_err(|e| format!("build discover client: {e}"))?;
+    let endpoints = adapter_ews::discover(email, password, &http)
         .await
         .map_err(|e| format!("EWS Autodiscover: {e}"))?;
     serde_json::to_vec(&endpoints).map_err(|e| format!("serialise DiscoveredEndpoints: {e}"))

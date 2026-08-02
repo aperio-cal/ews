@@ -187,7 +187,7 @@ impl EwsAdapter {
                     // `with_state_dir`).
                     self.events_sync = Mutex::new(restored);
                     tracing::debug!(
-                        target: "cal_adapter_ews::sync",
+                        target: "adapter_ews::sync",
                         path = %path.display(),
                         folders = count,
                         "loaded persisted sync state",
@@ -195,7 +195,7 @@ impl EwsAdapter {
                 }
                 Err(err) => {
                     tracing::warn!(
-                        target: "cal_adapter_ews::sync",
+                        target: "adapter_ews::sync",
                         path = %path.display(),
                         ?err,
                         "couldn't deserialize sync state; starting fresh",
@@ -207,7 +207,7 @@ impl EwsAdapter {
             }
             Err(err) => {
                 tracing::warn!(
-                    target: "cal_adapter_ews::sync",
+                    target: "adapter_ews::sync",
                     path = %path.display(),
                     ?err,
                     "couldn't read sync state; starting fresh",
@@ -239,7 +239,7 @@ impl EwsAdapter {
             Ok(b) => b,
             Err(err) => {
                 tracing::warn!(
-                    target: "cal_adapter_ews::sync",
+                    target: "adapter_ews::sync",
                     ?err,
                     "couldn't serialize sync state",
                 );
@@ -260,7 +260,7 @@ impl EwsAdapter {
             Ok(Ok(())) => {}
             Ok(Err(err)) => {
                 tracing::warn!(
-                    target: "cal_adapter_ews::sync",
+                    target: "adapter_ews::sync",
                     path = %path.display(),
                     ?err,
                     "couldn't write sync state",
@@ -270,7 +270,7 @@ impl EwsAdapter {
                 // JoinError from spawn_blocking — pool shutdown
                 // or the task panicked. Log + move on.
                 tracing::warn!(
-                    target: "cal_adapter_ews::sync",
+                    target: "adapter_ews::sync",
                     ?err,
                     "sync state write task failed",
                 );
@@ -331,7 +331,7 @@ impl EwsAdapter {
         // straight through.
         if let Some(cached) = self.cached_gal().await {
             tracing::debug!(
-                target: "cal_adapter_ews::gal",
+                target: "adapter_ews::gal",
                 cached = cached.len(),
                 "GAL cache hit",
             );
@@ -352,7 +352,7 @@ impl EwsAdapter {
             .map_err(to_core_error)?;
         *self.gal_cache.lock().await = Some((fresh.clone(), chrono::Utc::now()));
         tracing::debug!(
-            target: "cal_adapter_ews::gal",
+            target: "adapter_ews::gal",
             count = fresh.len(),
             elapsed_ms = chrono::Utc::now()
                 .signed_duration_since(started)
@@ -408,7 +408,7 @@ impl EwsAdapter {
             Ok(s) => s,
             Err(err) if is_sync_state_invalid(&err) => {
                 tracing::warn!(
-                    target: "cal_adapter_ews::sync",
+                    target: "adapter_ews::sync",
                     calendar = %calendar_id,
                     "SyncFolderItems cookie invalid; doing a full re-sync",
                 );
@@ -454,7 +454,7 @@ impl EwsAdapter {
                     // failing the whole refresh.
                     translate_failures += 1;
                     tracing::warn!(
-                        target: "cal_adapter_ews::sync",
+                        target: "adapter_ews::sync",
                         item_id = %item.item_id,
                         ?err,
                         "skipping item: could not translate to cal-core Event",
@@ -465,7 +465,7 @@ impl EwsAdapter {
 
         let cancelled_emitted = out.iter().filter(|e| e.cancelled).count();
         tracing::info!(
-            target: "cal_adapter_ews::sync",
+            target: "adapter_ews::sync",
             calendar = %calendar_id,
             cache_size,
             singles_emitted,
@@ -545,7 +545,7 @@ impl EwsAdapter {
                 Ok(t) => t,
                 Err(err) if is_sync_state_invalid(&err) => {
                     tracing::warn!(
-                        target: "cal_adapter_ews::sync",
+                        target: "adapter_ews::sync",
                         calendar = %calendar_id,
                         "SyncFolderItems cookie invalid; doing a full re-sync",
                     );
@@ -616,7 +616,7 @@ impl EwsAdapter {
         self.persist_events_sync(&snapshot).await;
 
         tracing::info!(
-            target: "cal_adapter_ews::sync",
+            target: "adapter_ews::sync",
             calendar = %calendar_id,
             full_resync = change_set.full_resync,
             changes = change_set.changes.len(),
@@ -656,7 +656,7 @@ impl EwsAdapter {
             Ok(o) => o,
             Err(err) if is_sync_state_invalid(&err) => {
                 tracing::warn!(
-                    target: "cal_adapter_ews::sync",
+                    target: "adapter_ews::sync",
                     list = %list_id,
                     "SyncFolderItems probe cookie invalid; re-probing from scratch",
                 );
@@ -772,7 +772,7 @@ fn emit_item_events(
 fn emit_into(item: &ParsedItem, calendar_id: &str, range: DateRange, out: &mut Vec<Event>) {
     if let Err(err) = emit_item_events(item, calendar_id, range, out) {
         tracing::warn!(
-            target: "cal_adapter_ews::sync",
+            target: "adapter_ews::sync",
             item_id = %item.item_id,
             ?err,
             "delta: skipping item that could not translate to cal-core Event",
@@ -814,7 +814,7 @@ impl CalendarFeature for EwsAdapter {
     async fn list_calendars(&self) -> CoreResult<Vec<Calendar>> {
         if let Some(cached) = self.cached_calendars().await {
             tracing::debug!(
-                target: "cal_adapter_ews::sync",
+                target: "adapter_ews::sync",
                 count = cached.len(),
                 "EwsAdapter::list_calendars cache hit",
             );
@@ -823,12 +823,12 @@ impl CalendarFeature for EwsAdapter {
         let result = api::list_calendars(&self.client).await;
         match &result {
             Ok(fresh) => tracing::info!(
-                target: "cal_adapter_ews::sync",
+                target: "adapter_ews::sync",
                 count = fresh.len(),
                 "EwsAdapter::list_calendars fetched",
             ),
             Err(err) => tracing::warn!(
-                target: "cal_adapter_ews::sync",
+                target: "adapter_ews::sync",
                 ?err,
                 "EwsAdapter::list_calendars failed",
             ),
@@ -845,7 +845,7 @@ impl CalendarFeature for EwsAdapter {
         // from "frontend is asking but sync fails" / "sync ok but
         // 0 events emitted".
         tracing::info!(
-            target: "cal_adapter_ews::sync",
+            target: "adapter_ews::sync",
             calendar = %calendar_id,
             range_start = %range.start.to_rfc3339(),
             range_end = %range.end.to_rfc3339(),
@@ -859,7 +859,7 @@ impl CalendarFeature for EwsAdapter {
         let result = self.refresh_and_read_events(calendar_id, range).await;
         if let Err(ref err) = result {
             tracing::warn!(
-                target: "cal_adapter_ews::sync",
+                target: "adapter_ews::sync",
                 calendar = %calendar_id,
                 ?err,
                 "EwsAdapter::get_events failed",
@@ -881,7 +881,7 @@ impl CalendarFeature for EwsAdapter {
         since_token: Option<&str>,
     ) -> CoreResult<ChangeSet<Event>> {
         tracing::info!(
-            target: "cal_adapter_ews::sync",
+            target: "adapter_ews::sync",
             calendar = %calendar_id,
             has_token = since_token.is_some(),
             "EwsAdapter::get_events_delta called",
@@ -891,7 +891,7 @@ impl CalendarFeature for EwsAdapter {
             .await;
         if let Err(ref err) = result {
             tracing::warn!(
-                target: "cal_adapter_ews::sync",
+                target: "adapter_ews::sync",
                 calendar = %calendar_id,
                 ?err,
                 "EwsAdapter::get_events_delta failed",
@@ -1218,7 +1218,7 @@ impl ContactsFeature for EwsAdapter {
             Ok(gal_hits) => out.extend(gal_hits),
             Err(err) => {
                 tracing::debug!(
-                    target: "cal_adapter_ews::gal",
+                    target: "adapter_ews::gal",
                     ?err,
                     "GAL search returned no usable results",
                 );
