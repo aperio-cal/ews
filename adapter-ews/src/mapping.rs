@@ -44,6 +44,7 @@ use cal_core::{
     AttendeeStatus, Calendar, Event, EventRecurrence, FreeBusy, FreeBusySlot, Reminder,
     ReminderKind,
 };
+use ical_mapping::zone_definitions::device_zone;
 
 use crate::error::{EwsError, EwsResult};
 use crate::windows_tz::ServerTimeZones;
@@ -1766,7 +1767,7 @@ pub fn to_event(item: ParsedItem, calendar_id: &str) -> EwsResult<Event> {
     let (tzid, end_tzid) = if item.is_all_day || kind.is_occurrence_like() {
         (None, None)
     } else {
-        event_zones(&item, start, || iana_time_zone::get_timezone().ok())
+        event_zones(&item, start, device_zone)
     };
     let recurrence: Option<EventRecurrence> = item.recurrence.as_ref().map(|r| {
         // Each modified occurrence DISPLACES the RRULE slot at
@@ -3400,7 +3401,7 @@ fn finish_zone(
 fn event_zones(
     item: &ParsedItem,
     start: DateTime<Utc>,
-    device: impl FnOnce() -> Option<String>,
+    device: impl FnOnce() -> Option<&'static str>,
 ) -> (Option<&'static str>, Option<&'static str>) {
     use crate::windows_tz::{read_series_definition, WindowsZoneRead};
     use microsoft_zones::Edge;
@@ -3410,7 +3411,7 @@ fn event_zones(
     );
     let start_beside_same_id = start_definition_for_the_end(item);
     let mut ask = Some(device);
-    let mut known: Option<Option<String>> = None;
+    let mut known: Option<Option<&'static str>> = None;
     let define = |edge: Edge| {
         let (id, definition) = match edge {
             Edge::Start => (start_id, item.start_zone_definition.as_ref()),
@@ -3422,7 +3423,7 @@ fn event_zones(
         let read = match definition {
             Some(definition) => {
                 let device = known.get_or_insert_with(|| ask.take().and_then(|ask| ask()));
-                read_series_definition(definition, start, device.as_deref())
+                read_series_definition(definition, start, *device)
             }
             None => WindowsZoneRead::Unknown,
         };
@@ -9302,10 +9303,10 @@ mod tests {
                 to: "only".into(),
             }],
         };
-        let zone = |definition: Option<ZoneDefinition>, device: Option<&str>| {
+        let zone = |definition: Option<ZoneDefinition>, device: Option<&'static str>| {
             let (start_zone, end_zone) =
                 event_zones(&master(definition, "Customized Time Zone"), start, || {
-                    device.map(str::to_string)
+                    device
                 });
             // The end names the start's id without a definition of its own,
             // so it reads the start's (3d, D5).
@@ -9377,7 +9378,7 @@ mod tests {
             event_zones(
                 &master(Some(w_europe.clone()), "tzone://Microsoft/Utc"),
                 start,
-                || { Some("Europe/Berlin".into()) }
+                || Some("Europe/Berlin")
             ),
             (None, None)
         );
@@ -9528,7 +9529,7 @@ mod tests {
             Some(fixed_definition("-PT3H")),
         );
         let start = utc("2026-05-20T08:00:00Z");
-        let (start_zone, end_zone) = event_zones(&item, start, || Some("Europe/Berlin".into()));
+        let (start_zone, end_zone) = event_zones(&item, start, || Some("Europe/Berlin"));
         assert_eq!(start_zone, Some("Europe/Berlin"));
         let end_zone = end_zone.expect("+03:00 is a zone's clock");
         assert!(
@@ -9556,7 +9557,7 @@ mod tests {
                     None,
                 ),
                 start,
-                || Some("Europe/Berlin".into()),
+                || Some("Europe/Berlin"),
             )
         };
         let berlin = Some("Europe/Berlin");
@@ -9575,7 +9576,7 @@ mod tests {
             let count = std::cell::Cell::new(0);
             let _ = event_zones(item, start, || {
                 count.set(count.get() + 1);
-                Some("Europe/Berlin".into())
+                Some("Europe/Berlin")
             });
             count.get()
         };

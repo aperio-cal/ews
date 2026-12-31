@@ -3,7 +3,7 @@ resolver = "2"
 members = ["adapter-ews", "adapter-ews-plugin"]
 
 [workspace.package]
-version = "0.3.1"
+version = "0.3.2"
 edition = "2021"
 rust-version = "1.90"
 authors = ["Aperio Contributors"]
@@ -25,7 +25,6 @@ series-steps = { git = "https://github.com/aperio-cal/aperio", branch = "main" }
 async-trait = "0.1"
 chrono = { version = "0.4", features = ["serde"] }
 futures = "0.3"
-iana-time-zone = "0.1"
 quick-xml = { version = "0.36", features = ["serialize"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
