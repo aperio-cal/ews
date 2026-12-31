@@ -56,6 +56,7 @@ use cal_core::{
     DateRange, Error as CoreError, Event, FreeBusy, ItemRef, NewContact, NewEvent, NewTask,
     Result as CoreResult, Task, TaskList, TasksFeature,
 };
+use ical_mapping::zone_definitions::device_zone;
 use tokio::sync::Mutex;
 
 use crate::api::SyncedFolderState;
@@ -485,7 +486,7 @@ impl EwsAdapter {
         format!(
             "{}~{}",
             windows_tz::translation_id(),
-            iana_time_zone::get_timezone().unwrap_or_default()
+            device_zone().unwrap_or_default()
         )
     }
 
@@ -2701,7 +2702,7 @@ mod delta_read_tests {
         assert_eq!(titles(&third), ["Alpha v2", "Bravo"]);
 
         // Decision 216: the token names the device's zone too ...
-        let zone = iana_time_zone::get_timezone().expect("the test machine names its zone");
+        let zone = device_zone().expect("the test machine names its zone");
         assert!(
             second
                 .new_token
