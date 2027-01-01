@@ -276,6 +276,7 @@ impl EwsAdapter {
         let fresh = contacts::get_contacts(&self.client, contacts::GAL_LIST_ID)
             .await
             .map_err(to_core_error)?;
+        let fresh = fresh.contacts;
         *self.gal_cache.lock().await = Some((fresh.clone(), chrono::Utc::now()));
         tracing::debug!(
             target: "adapter_ews::gal",
@@ -1174,9 +1175,16 @@ impl ContactsFeature for EwsAdapter {
         if list_id == contacts::GAL_LIST_ID {
             return self.get_gal_contacts_cached().await;
         }
-        contacts::get_contacts(&self.client, list_id)
+        let folder = contacts::get_contacts(&self.client, list_id)
             .await
-            .map_err(to_core_error)
+            .map_err(to_core_error)?;
+        if folder.unread.is_empty() {
+            return Ok(folder.contacts);
+        }
+        // Left out without a word they would count as deleted.
+        Err(CoreError::Protocol(
+            "Exchange does not say who is in a contact list".into(),
+        ))
     }
 
     /// Host-driven incremental contact read (CACHE-8). Same CTag-style
@@ -1193,27 +1201,41 @@ impl ContactsFeature for EwsAdapter {
                 "the EWS GAL (ResolveNames) has no per-folder delta sync".into(),
             ));
         }
-        let (need_full, cookie) = self
-            .probe_list_changes(list_id, since_token)
+        // The lists Exchange did not tell are named after the cookie, each on a
+        // line of its own: asked for again, they need no read of the others.
+        let mut lines = since_token.unwrap_or_default().lines();
+        let since = lines.next().filter(|since| !since.is_empty());
+        let unread: Vec<String> = lines.map(str::to_owned).collect();
+        let (changed, cookie) = self
+            .probe_list_changes(list_id, since)
             .await
             .map_err(to_core_error)?;
+        let need_full = changed
+            || contacts::is_told_of(&self.client, &unread)
+                .await
+                .map_err(to_core_error)?;
+        let token = |unread: &[String]| {
+            let lines = std::iter::once(&cookie).chain(unread);
+            let lines: Vec<&str> = lines.map(String::as_str).collect();
+            Some(lines.join("\n"))
+        };
         if need_full {
-            let contacts = contacts::get_contacts(&self.client, list_id)
+            let folder = contacts::get_contacts(&self.client, list_id)
                 .await
                 .map_err(to_core_error)?;
             Ok(ChangeSet {
-                changes: contacts,
+                changes: folder.contacts,
                 deletions: Vec::new(),
-                new_token: Some(cookie),
+                new_token: token(&folder.unread),
                 full_resync: true,
                 complete: false,
-                unfetched: Vec::new(),
+                unfetched: folder.unread,
             })
         } else {
             Ok(ChangeSet {
                 changes: Vec::new(),
                 deletions: Vec::new(),
-                new_token: Some(cookie),
+                new_token: token(&unread),
                 full_resync: false,
                 complete: false,
                 unfetched: Vec::new(),
@@ -2994,6 +3016,59 @@ mod tasks_contacts_delta_tests {
         assert_eq!(made_up.changes.len(), 1);
         assert_eq!(made_up.new_token.as_deref(), Some("TC1"));
         from_the_hosts.assert_async().await;
+    }
+
+    /// A contact list Exchange does not tell is asked for with every refresh, and the folder is
+    /// read again once it does.
+    #[tokio::test]
+    async fn a_list_that_was_not_told_is_asked_for_alone() {
+        use mockito::Matcher::Regex;
+        let list = |members: &str| {
+            format!(
+                r#"<t:DistributionList><t:ItemId Id="L1" ChangeKey="K"/><t:DisplayName>Team</t:DisplayName>{members}</t:DistributionList>"#
+            )
+        };
+        let answer = |operation: &str, class: &str, code: &str, items: &str| {
+            format!(
+                r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"
+xmlns:m="http://schemas.microsoft.com/exchange/services/2006/messages"
+xmlns:t="http://schemas.microsoft.com/exchange/services/2006/types"><s:Body>
+<m:{operation}><m:ResponseMessages><m:{operation}Message ResponseClass="{class}">
+<m:ResponseCode>{code}</m:ResponseCode><m:Items>{items}</m:Items>
+</m:{operation}Message></m:ResponseMessages></m:{operation}></s:Body></s:Envelope>"#
+            )
+        };
+        let told = answer(
+            "GetItemResponse",
+            "Success",
+            "NoError",
+            &list("<t:Members/>"),
+        );
+        let broken = answer("GetItemResponse", "Error", "ErrorItemCorrupt", "");
+        let found = answer("FindItemResponse", "Success", "NoError", &list(""));
+        for (since, members, reads, next) in [
+            (None, &broken, 1, "C2\nL1"),
+            (Some("C1\nL1"), &broken, 0, "C2\nL1"),
+            (Some("C1\nL1"), &told, 1, "C2"),
+            (Some("C1"), &broken, 0, "C2"),
+        ] {
+            let mut server = Server::new_async().await;
+            let mut mock = async |asked: &str, answer: &str| {
+                let mock = server.mock("POST", "/").match_body(Regex(asked.into()));
+                mock.with_body(answer).create_async().await
+            };
+            let _probe = mock("<m:SyncFolderItems", &probe_page("C2", "")).await;
+            let _members = mock("<m:GetItem>", members).await;
+            let folder = mock("<m:FindItem ", &found).await.expect(reads);
+            let adapter = EwsAdapter::new(server.url(), creds());
+            let delta = adapter.get_contacts_delta("F|K", since).await.unwrap();
+            assert_eq!(delta.new_token.as_deref(), Some(next), "{since:?}");
+            assert_eq!(delta.full_resync, reads == 1, "{since:?}");
+            let unread = usize::from(reads == 1 && next != "C2");
+            assert_eq!(delta.unfetched.len(), unread, "{since:?}");
+            assert_eq!(delta.changes.len(), reads - unread, "{since:?}");
+            folder.assert_async().await;
+        }
     }
 
     #[tokio::test]

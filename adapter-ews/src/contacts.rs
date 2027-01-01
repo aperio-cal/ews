@@ -78,6 +78,8 @@
 //!   4. **Remove** via `DeleteAttachment` on the existing
 //!      ContactPicture attachment id.
 
+use std::collections::{HashMap, HashSet};
+
 use base64::Engine;
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use futures::stream::{self, StreamExt, TryStreamExt};
@@ -92,7 +94,7 @@ use crate::error::{EwsError, EwsResult};
 use crate::mapping::{
     created_under_property_xml, parse_ews_datetime, parse_first_item_id, split_calendar_id,
 };
-use crate::soap::{delete_calendar_item, delete_field_xml, escape_xml, wrap};
+use crate::soap::{check_for_fault, delete_calendar_item, delete_field_xml, escape_xml, wrap};
 
 /// Sentinel id for the synthetic "Globale Adressliste" entry the
 /// adapter surfaces alongside the user's personal contact folders.
@@ -173,18 +175,89 @@ pub async fn list_contact_lists(client: &EwsClient) -> EwsResult<Vec<ContactList
 /// The synthetic GAL list dispatches into `get_gal_contacts`,
 /// which pages `FindPeople` against the directory rather than
 /// `FindItem` against a folder.
-pub async fn get_contacts(client: &EwsClient, list_id: &str) -> EwsResult<Vec<Contact>> {
+pub async fn get_contacts(client: &EwsClient, list_id: &str) -> EwsResult<InFolder> {
     if list_id == GAL_LIST_ID {
-        return get_gal_contacts(client).await;
+        let contacts = get_gal_contacts(client).await?;
+        return Ok(InFolder {
+            contacts,
+            unread: Vec::new(),
+        });
     }
     let (folder_id, change_key) = split_calendar_id(list_id);
     let body = find_contacts_in_folder(&folder_id, change_key.as_deref());
     let xml = client.post_soap(body).await?;
-    let parsed = parse_find_contact_item_response(&xml)?;
-    Ok(parsed
+    let mut parsed = parse_find_contact_item_response(&xml)?;
+    let unread = read_members(client, &mut parsed).await?;
+    let (unread, read): (Vec<_>, Vec<_>) = parsed
         .into_iter()
-        .map(|item| to_contact(item, list_id))
-        .collect())
+        .partition(|item| unread.contains(&item.item_id));
+    let contact = |item| to_contact(item, list_id);
+    Ok(InFolder {
+        contacts: read.into_iter().map(contact).collect(),
+        unread: unread.into_iter().map(|item| item.item_id).collect(),
+    })
+}
+
+/// The contacts of a folder.
+pub struct InFolder {
+    pub contacts: Vec<Contact>,
+    /// The item ids of the lists that are there too, of which Exchange did not say who is in them.
+    pub unread: Vec<String>,
+}
+
+/// Fills in who is in the lists among `contacts`: a `FindItem` does not say. Answers those it
+/// was not told of, because they are gone by now or broken: they say nothing of the others.
+async fn read_members(
+    client: &EwsClient,
+    contacts: &mut [ParsedContact],
+) -> EwsResult<HashSet<String>> {
+    let mut unread = HashSet::new();
+    let mut lists: Vec<&mut ParsedContact> = contacts
+        .iter_mut()
+        .filter(|contact| contact.members.is_some())
+        .collect();
+    for lists in lists.chunks_mut(100) {
+        let ids: Vec<&str> = lists.iter().map(|list| list.item_id.as_str()).collect();
+        let mut told = members_of(client, &ids).await?;
+        for list in lists {
+            // Nobody in it would be something else.
+            match told.remove(&list.item_id) {
+                Some(members) => list.members = members,
+                None => drop(unread.insert(list.item_id.clone())),
+            }
+        }
+    }
+    Ok(unread)
+}
+
+/// Who is in the lists `ids`, as far as Exchange says.
+async fn members_of(
+    client: &EwsClient,
+    ids: &[&str],
+) -> EwsResult<HashMap<String, Option<Vec<GroupMember>>>> {
+    let answer = client
+        .post_soap_raw(get_contact_items(ids, &[MEMBERS]))
+        .await?;
+    if let Err(err) = check_for_fault(&answer) {
+        let is_of_one = answer.contains("GetItemResponseMessage");
+        if !is_of_one || crate::busy_detail(&err).is_some() {
+            return Err(err);
+        }
+        tracing::warn!(%err, "Exchange does not say who is in a contact list");
+    }
+    let lists = parse_find_contact_item_response(&answer)?.into_iter();
+    Ok(lists.map(|list| (list.item_id, list.members)).collect())
+}
+
+/// Whether Exchange says by now who is in one of the lists `ids`, of which it did not before.
+pub async fn is_told_of(client: &EwsClient, ids: &[String]) -> EwsResult<bool> {
+    let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+    for ids in ids.chunks(100) {
+        if !members_of(client, ids).await?.is_empty() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Synthetic ContactList representing the corporate GAL. The id
@@ -234,8 +307,6 @@ fn gal_contact_list() -> ContactList {
 /// the whole directory. The first busy answer ends the walk with that error,
 /// and the GAL cached before stays.
 async fn get_gal_contacts(client: &EwsClient) -> EwsResult<Vec<Contact>> {
-    use std::collections::HashMap;
-
     // Clone the client once up front so each in-flight future
     // can carry its own owned handle — reqwest::Client is cheap
     // to clone (Arc-wrapped state) and this dodges the
@@ -552,7 +623,8 @@ async fn upload_contact_photo(
 ///
 /// It goes over the version the edit was made from alone ([`Contact::etag`],
 /// the ChangeKey): the whole contact is written, and with it whatever somebody
-/// else changed since would go back.
+/// else changed since would go back. Of a list only who came and who went is, so who is in it is
+/// read before.
 pub async fn update_contact(client: &EwsClient, contact: &Contact) -> EwsResult<Contact> {
     if contact.list_id == GAL_LIST_ID {
         return Err(EwsError::Protocol(
@@ -560,7 +632,14 @@ pub async fn update_contact(client: &EwsClient, contact: &Contact) -> EwsResult<
         ));
     }
     let (item_id, change_key) = split_calendar_id(&contact.id);
-    let (set_xml, delete_xml) = contact_to_update_field_xml(contact);
+    let (set_xml, delete_xml) = match &contact.members {
+        None => contact_to_update_field_xml(contact),
+        Some(members) => {
+            let stood = whole_contact(client, contact).await?;
+            let stood = stood.members.unwrap_or_default();
+            list_to_update_field_xml(&contact.display_name, members, &stood)?
+        }
+    };
     let seen = contact.etag.as_deref();
     let envelope = update_contact_item(
         &item_id,
@@ -698,7 +777,6 @@ pub fn find_contacts_in_folder(folder_id: &str, change_key: Option<&str>) -> Str
           <t:FieldURI FieldURI="contacts:Department"/>
           <t:FieldURI FieldURI="contacts:JobTitle"/>
           <t:FieldURI FieldURI="contacts:HasPicture"/>
-          <t:FieldURI FieldURI="distributionlist:Members"/>
         </t:AdditionalProperties>
       </m:ItemShape>
       <m:ParentFolderIds>
@@ -732,10 +810,24 @@ fn get_whole_contact(item_id: &str) -> String {
         "contacts:HasPicture",
         "contacts:CompleteName",
         "contacts:PhysicalAddresses",
-        "distributionlist:Members",
+        MEMBERS,
     ];
-    let fields = fields.map(|field| format!(r#"          <t:FieldURI FieldURI="{field}"/>"#));
-    let (fields, id) = (fields.join("\n"), escape_xml(item_id));
+    get_contact_items(&[item_id], &fields)
+}
+
+const MEMBERS: &str = "distributionlist:Members";
+
+/// SOAP body for `GetItem` of `fields` of these contacts.
+fn get_contact_items(item_ids: &[&str], fields: &[&str]) -> String {
+    let fields: Vec<String> = fields
+        .iter()
+        .map(|field| format!(r#"          <t:FieldURI FieldURI="{field}"/>"#))
+        .collect();
+    let ids: Vec<String> = item_ids
+        .iter()
+        .map(|id| format!(r#"        <t:ItemId Id="{}"/>"#, escape_xml(id)))
+        .collect();
+    let (fields, ids) = (fields.join("\n"), ids.join("\n"));
     wrap(&format!(
         r#"    <m:GetItem>
       <m:ItemShape>
@@ -746,23 +838,20 @@ fn get_whole_contact(item_id: &str) -> String {
         </t:AdditionalProperties>
       </m:ItemShape>
       <m:ItemIds>
-        <t:ItemId Id="{id}"/>
+{ids}
       </m:ItemIds>
     </m:GetItem>"#,
     ))
 }
 
 /// `seen` with everything Exchange holds of it now, its postal addresses and the title and
-/// suffix of its name as well, and the members of a list that have no address.
+/// suffix of its name as well.
 pub async fn whole_contact(client: &EwsClient, seen: &Contact) -> EwsResult<Contact> {
     let (item_id, _) = split_calendar_id(&seen.id);
     let answer = client.post_soap(get_whole_contact(&item_id)).await?;
     let item = parse_find_contact_item_response(&answer)?.pop();
     let item = item.ok_or_else(|| EwsError::Protocol("the contact was not in the answer".into()));
-    item.map(|item| Contact {
-        members: item.members.clone(),
-        ..to_contact(item, &seen.list_id)
-    })
+    item.map(|item| to_contact(item, &seen.list_id))
 }
 
 /// SOAP body for `CreateItem` into a contact folder. Wraps the
@@ -1047,6 +1136,8 @@ pub fn parse_find_contact_item_response(xml: &str) -> EwsResult<Vec<ParsedContac
     // GroupMember entries. The Mailbox shape is
     // `<t:Mailbox><t:Name>…</t:Name><t:EmailAddress>…</t:EmailAddress></t:Mailbox>`
     // — we keep the in-flight name + email and finalise on Mailbox-End.
+    // Exchange calls a member by the `Key` of its `<t:Member>`.
+    let mut current_member_key: Option<String> = None;
     let mut current_member_name: Option<String> = None;
     let mut current_member_email: Option<String> = None;
 
@@ -1073,7 +1164,8 @@ pub fn parse_find_contact_item_response(xml: &str) -> EwsResult<Vec<ParsedContac
                     continue;
                 }
                 match local.as_slice() {
-                    b"itemid" => {
+                    // A member that is a contact has an id of its own.
+                    b"itemid" if in_collection != Some("members") => {
                         for a in e.attributes().flatten() {
                             let key = a.key.as_ref();
                             if key.eq_ignore_ascii_case(b"Id") {
@@ -1132,6 +1224,13 @@ pub fn parse_find_contact_item_response(xml: &str) -> EwsResult<Vec<ParsedContac
                         // `<t:Mailbox>` blocks are routed to
                         // GroupMember instead of EmailAddresses.
                         in_collection = Some("members");
+                    }
+                    b"member" if in_collection == Some("members") => {
+                        current_member_key = e
+                            .attributes()
+                            .flatten()
+                            .find(|a| a.key.local_name().as_ref().eq_ignore_ascii_case(b"Key"))
+                            .and_then(|a| String::from_utf8(a.value.to_vec()).ok());
                     }
                     b"mailbox" if in_collection == Some("members") => {
                         current_member_name = None;
@@ -1221,12 +1320,17 @@ pub fn parse_find_contact_item_response(xml: &str) -> EwsResult<Vec<ParsedContac
                     continue;
                 }
                 if local == b"mailbox" && in_collection == Some("members") {
-                    // One without an email, such as another list, is a member too:
-                    // `to_contact` leaves it out.
-                    let email = current_member_email.take().unwrap_or_default();
+                    // One without an email, such as another list, is a member too. Somebody of
+                    // the organisation may have Exchange's own kind of address, which is no mail
+                    // address (`/o=…/cn=…`).
+                    let email = current_member_email.take().filter(|it| it.contains('@'));
                     let name = current_member_name.take().filter(|s| !s.is_empty());
                     if let Some(members) = current.members.as_mut() {
-                        members.push(GroupMember { name, email });
+                        members.push(GroupMember {
+                            name,
+                            email: email.unwrap_or_default(),
+                            reference: current_member_key.take(),
+                        });
                     }
                     text_target = None;
                     continue;
@@ -1458,11 +1562,7 @@ pub fn to_contact(item: ParsedContact, list_id: &str) -> Contact {
         phone_numbers: item.phone_numbers,
         birthday,
         notes: item.body,
-        // The picker can't act on a member without an address.
-        members: item.members.map(|mut members| {
-            members.retain(|member| !member.email.is_empty());
-            members
-        }),
+        members: item.members,
         has_photo: item.has_picture,
         // A listing does not ask for the postal addresses, as
         // `new_contact_to_contact_item_xml` does not write them: a save
@@ -1630,7 +1730,14 @@ fn new_distribution_list_to_item_xml(
             escape_xml(display_name),
         ));
     }
-    out.push_str("          <t:Members>\n");
+    out.push_str(&members_xml(members));
+    out.push_str("        </t:DistributionList>");
+    out
+}
+
+/// `<t:Members>` with those who have an address.
+fn members_xml<'a>(members: impl IntoIterator<Item = &'a GroupMember>) -> String {
+    let mut out = String::from("          <t:Members>\n");
     for m in members {
         if m.email.is_empty() {
             continue;
@@ -1655,8 +1762,58 @@ fn new_distribution_list_to_item_xml(
         out.push_str("            </t:Member>\n");
     }
     out.push_str("          </t:Members>\n");
-    out.push_str("        </t:DistributionList>");
     out
+}
+
+/// What an `UpdateItem` has to say so that the list is called `name` and has `members`, where
+/// `stood` are in it. Nobody who stays is written anew: Exchange links a member to a contact, to
+/// another list or to somebody of the organisation, and an address alone would be none of these.
+fn list_to_update_field_xml(
+    name: &str,
+    members: &[GroupMember],
+    stood: &[GroupMember],
+) -> EwsResult<(String, String)> {
+    let mut set = String::from(
+        "            <t:SetItemField>\n              <t:FieldURI FieldURI=\"contacts:DisplayName\"/>\n              <t:DistributionList>\n",
+    );
+    set.push_str(&format!(
+        "                <t:DisplayName>{}</t:DisplayName>\n",
+        escape_xml(name),
+    ));
+    set.push_str("              </t:DistributionList>\n            </t:SetItemField>\n");
+
+    let mut goes: Vec<&GroupMember> = stood.iter().collect();
+    let mut comes = Vec::new();
+    for member in members {
+        // Whoever was typed is the one with that address, unless the name is another one.
+        let is_renamed = |old: &GroupMember| {
+            member.reference.is_none() && member.name.is_some() && member.name != old.name
+        };
+        let same = goes
+            .iter()
+            .position(|old| old.is_same_as(member) && !is_renamed(old));
+        match same {
+            Some(at) => drop(goes.remove(at)),
+            None => comes.push(member),
+        }
+    }
+    let mut del = String::new();
+    for member in goes {
+        let key = member.reference.as_deref().ok_or_else(|| {
+            EwsError::Protocol("a member of the list has no key to take it out by".into())
+        })?;
+        del.push_str(&format!(
+            "            <t:DeleteItemField><t:IndexedFieldURI FieldURI=\"distributionlist:Members:Member\" FieldIndex=\"{}\"/></t:DeleteItemField>\n",
+            escape_xml(key),
+        ));
+    }
+    if comes.iter().any(|member| !member.email.is_empty()) {
+        set.push_str(&format!(
+            "            <t:AppendToItemField>\n              <t:FieldURI FieldURI=\"{MEMBERS}\"/>\n              <t:DistributionList>\n{}              </t:DistributionList>\n            </t:AppendToItemField>\n",
+            members_xml(comes),
+        ));
+    }
+    Ok((set, del))
 }
 
 /// Build the `<t:Updates>` body for an `UpdateItem` envelope —
@@ -1664,54 +1821,8 @@ fn new_distribution_list_to_item_xml(
 /// adapter pattern: present fields get `SetItemField`, cleared
 /// fields get `DeleteItemField` so EWS clears the server value.
 ///
-/// Distribution lists take a different path — see the early-return
-/// branch — because the Updates shape wants a `<t:DistributionList>`
-/// wrapper instead of a `<t:Contact>` wrapper inside SetItemField.
+/// A distribution list has a body of its own ([`list_to_update_field_xml`]).
 pub fn contact_to_update_field_xml(contact: &Contact) -> (String, String) {
-    if let Some(members) = contact.members.as_ref() {
-        // Group updates target two fields: DisplayName and the full
-        // Members collection. We rewrite Members in toto rather than
-        // diffing — EWS does support per-member SetItemField, but
-        // the diff logic on the client side is more code than it
-        // saves on the wire for the membership sizes Aperio sees.
-        let mut set = String::new();
-        set.push_str(
-            "            <t:SetItemField>\n              <t:FieldURI FieldURI=\"contacts:DisplayName\"/>\n              <t:DistributionList>\n",
-        );
-        set.push_str(&format!(
-            "                <t:DisplayName>{}</t:DisplayName>\n",
-            escape_xml(&contact.display_name),
-        ));
-        set.push_str("              </t:DistributionList>\n            </t:SetItemField>\n");
-
-        set.push_str(
-            "            <t:SetItemField>\n              <t:FieldURI FieldURI=\"distributionlist:Members\"/>\n              <t:DistributionList>\n                <t:Members>\n",
-        );
-        for m in members {
-            if m.email.is_empty() {
-                continue;
-            }
-            set.push_str("                  <t:Member>\n");
-            set.push_str("                    <t:Mailbox>\n");
-            if let Some(name) = m.name.as_deref().filter(|s| !s.is_empty()) {
-                set.push_str(&format!(
-                    "                      <t:Name>{}</t:Name>\n",
-                    escape_xml(name),
-                ));
-            }
-            set.push_str(&format!(
-                "                      <t:EmailAddress>{}</t:EmailAddress>\n",
-                escape_xml(&m.email),
-            ));
-            set.push_str("                      <t:RoutingType>SMTP</t:RoutingType>\n");
-            set.push_str("                    </t:Mailbox>\n");
-            set.push_str("                  </t:Member>\n");
-        }
-        set.push_str(
-            "                </t:Members>\n              </t:DistributionList>\n            </t:SetItemField>\n",
-        );
-        return (set, String::new());
-    }
     let mut set = String::new();
     let mut del = String::new();
 
@@ -3480,32 +3591,202 @@ mod busy_tests {
         .unwrap()
     }
 
-    /// A member of a list may be another list, which has no address.
-    #[tokio::test]
-    async fn a_whole_list_has_its_members_without_an_address() {
-        let answer = r#"<m:GetItemResponse><m:ResponseMessages><m:GetItemResponseMessage ResponseClass="Success">
-<m:ResponseCode>NoError</m:ResponseCode><m:Items><t:DistributionList>
-<t:ItemId Id="C1" ChangeKey="CK"/><t:DisplayName>Friends</t:DisplayName>
-<t:Members><t:Member><t:Mailbox><t:Name>Ada</t:Name><t:EmailAddress>ada@example.org</t:EmailAddress></t:Mailbox></t:Member>
-<t:Member><t:Mailbox><t:Name>Family</t:Name><t:MailboxType>PrivateDL</t:MailboxType></t:Mailbox></t:Member></t:Members>
-</t:DistributionList></m:Items></m:GetItemResponseMessage></m:ResponseMessages></m:GetItemResponse>"#;
-        let mut server = Server::new_async().await;
-        let _asked = server
-            .mock("POST", mockito::Matcher::Any)
-            .with_body(envelope(answer))
-            .create_async()
-            .await;
-        let member = |name: &str, email: &str| GroupMember {
-            name: Some(name.into()),
+    /// A list with a contact, another list, somebody of the organisation, and an address.
+    const LIST: &str = r#"<t:DistributionList>
+<t:ItemId Id="C1" ChangeKey="CK1"/><t:DisplayName>Friends</t:DisplayName><t:Members>
+<t:Member Key="K+1="><t:Mailbox><t:Name>Ada</t:Name><t:EmailAddress>ada@example.org</t:EmailAddress>
+<t:RoutingType>SMTP</t:RoutingType><t:MailboxType>Contact</t:MailboxType><t:ItemId Id="ADA" ChangeKey="X"/></t:Mailbox></t:Member>
+<t:Member Key="K+2="><t:Mailbox><t:Name>Family</t:Name><t:MailboxType>PrivateDL</t:MailboxType></t:Mailbox></t:Member>
+<t:Member Key="K+3="><t:Mailbox><t:Name>Cy</t:Name><t:EmailAddress>/o=Org/cn=cy</t:EmailAddress>
+<t:RoutingType>EX</t:RoutingType></t:Mailbox></t:Member>
+<t:Member Key="K+4="><t:Mailbox><t:EmailAddress>dee@example.org</t:EmailAddress></t:Mailbox></t:Member>
+</t:Members></t:DistributionList>"#;
+
+    fn in_answer(operation: &str, items: &str) -> String {
+        envelope(&format!(
+            r#"<m:{operation}><m:ResponseMessages><m:Message ResponseClass="Success">
+<m:ResponseCode>NoError</m:ResponseCode><m:Items>{items}</m:Items></m:Message></m:ResponseMessages></m:{operation}>"#
+        ))
+    }
+
+    fn member(name: &str, email: &str, key: &str) -> GroupMember {
+        GroupMember {
+            name: Some(name.to_owned()).filter(|it| !it.is_empty()),
             email: email.into(),
+            reference: Some(key.to_owned()).filter(|it| !it.is_empty()),
+        }
+    }
+
+    fn listed() -> [GroupMember; 4] {
+        [
+            member("Ada", "ada@example.org", "K+1="),
+            member("Family", "", "K+2="),
+            member("Cy", "", "K+3="),
+            member("", "dee@example.org", "K+4="),
+        ]
+    }
+
+    /// A listing of a folder does not say who is in a list, so the lists are asked for. One that
+    /// Exchange does not hand out says nothing of the others.
+    #[tokio::test]
+    async fn a_list_has_all_its_members() {
+        let found = r#"<t:Contact><t:ItemId Id="P1"/><t:DisplayName>Ada</t:DisplayName></t:Contact>
+<t:DistributionList><t:ItemId Id="C2" ChangeKey="CK2"/><t:DisplayName>Broken</t:DisplayName></t:DistributionList>
+<t:DistributionList><t:ItemId Id="C1" ChangeKey="CK1"/><t:DisplayName>Friends</t:DisplayName></t:DistributionList>"#;
+        let refused = |code: &str| {
+            format!(
+                r#"<m:GetItemResponseMessage ResponseClass="Error"><m:MessageText>No.</m:MessageText>
+<m:ResponseCode>{code}</m:ResponseCode><m:Items/></m:GetItemResponseMessage>"#
+            )
         };
-        let (ada, family) = (member("Ada", "ada@example.org"), member("Family", ""));
-        let seen = contact_seen_as(Some("CK"));
-        let whole = whole_contact(&client_for(&server), &seen).await.unwrap();
-        assert_eq!(whole.members, Some(vec![ada.clone(), family]));
-        let item = parse_find_contact_item_response(&envelope(answer)).unwrap();
-        let listed = to_contact(item.into_iter().next().unwrap(), "FOLDER");
-        assert_eq!(listed.members, Some(vec![ada]));
+        let told = format!(
+            r#"<m:GetItemResponseMessage ResponseClass="Success"><m:ResponseCode>NoError</m:ResponseCode>
+<m:Items>{LIST}</m:Items></m:GetItemResponseMessage>"#
+        );
+        let answers = |messages: &str| {
+            envelope(&format!(
+                "<m:GetItemResponse><m:ResponseMessages>{messages}</m:ResponseMessages></m:GetItemResponse>"
+            ))
+        };
+        let fault = envelope(
+            "<soap:Fault><faultcode>a:ErrorSchemaValidation</faultcode>\
+             <faultstring>No.</faultstring></soap:Fault>",
+        );
+        let (corrupt, busy) = (refused("ErrorItemCorrupt"), refused("ErrorServerBusy"));
+        for (answer, read) in [
+            (
+                answers(&format!("{corrupt}{told}")),
+                Some(vec!["P1", "C1|CK1"]),
+            ),
+            (answers(&format!("{corrupt}{corrupt}")), Some(vec!["P1"])),
+            (answers(""), Some(vec!["P1"])),
+            (answers(&format!("{busy}{told}")), None),
+            (fault, None),
+        ] {
+            let mut server = Server::new_async().await;
+            let mut held = Vec::new();
+            for (asked, answer) in [
+                ("m:FindItem", in_answer("FindItemResponse", found)),
+                (
+                    r#"distributionlist:Members(?s:.*)<m:ItemIds>\s*<t:ItemId Id="C2"/>\s*<t:ItemId Id="C1"/>\s*</m:ItemIds>"#,
+                    answer,
+                ),
+            ] {
+                let mock = server.mock("POST", "/").expect(1);
+                let mock = mock.match_body(mockito::Matcher::Regex(asked.into()));
+                held.push(mock.with_body(answer).create_async().await);
+            }
+            let folder = get_contacts(&client_for(&server), "FOLDER").await;
+            for asked in held {
+                asked.assert_async().await;
+            }
+            let Some(read) = read else {
+                assert!(folder.is_err());
+                continue;
+            };
+            let folder = folder.unwrap();
+            let ids: Vec<&str> = folder.contacts.iter().map(|it| &*it.id).collect();
+            assert_eq!(ids, read);
+            assert_eq!(folder.contacts[0].members, None);
+            if let Some(friends) = folder.contacts.get(1) {
+                assert_eq!(friends.members.as_deref(), Some(&listed()[..]));
+            }
+            // Those that are missing are named, so nobody takes them for deleted.
+            let missing = ["C2|CK2", "C1|CK1"]
+                .into_iter()
+                .filter(|it| !read.contains(it));
+            let missing = missing.map(|it| it.split('|').next().unwrap());
+            assert_eq!(folder.unread, missing.collect::<Vec<_>>());
+        }
+    }
+
+    /// Only who came and who went is written. Whoever stays keeps the link Exchange has.
+    #[test]
+    fn a_list_is_told_who_came_and_who_went() {
+        let [ada, family, cy, dee] = listed();
+        let typed = |name: &str, email: &str| member(name, email, "");
+        for (members, gone, come) in [
+            (
+                vec![dee.clone(), cy.clone(), ada.clone(), family.clone()],
+                vec![],
+                vec![],
+            ),
+            (vec![ada.clone(), cy.clone()], vec!["K+2=", "K+4="], vec![]),
+            (
+                vec![
+                    ada.clone(),
+                    family.clone(),
+                    cy.clone(),
+                    dee.clone(),
+                    typed("Eve", "eve@example.org"),
+                ],
+                vec![],
+                vec!["eve@example.org"],
+            ),
+            // Typed with the address of somebody who is in it.
+            (
+                vec![
+                    typed("", "Ada@example.org"),
+                    family.clone(),
+                    cy.clone(),
+                    dee.clone(),
+                ],
+                vec![],
+                vec![],
+            ),
+            (
+                vec![
+                    typed("Ada L.", "ada@example.org"),
+                    family.clone(),
+                    cy.clone(),
+                    dee.clone(),
+                ],
+                vec!["K+1="],
+                vec!["ada@example.org"],
+            ),
+        ] {
+            let (set, del) = list_to_update_field_xml("Pals", &members, &listed()).unwrap();
+            assert!(set.contains("<t:DisplayName>Pals</t:DisplayName>"), "{set}");
+            let between = |xml: &str, start: &str, end: &str| -> Vec<String> {
+                let parts = xml.split(start).skip(1);
+                parts
+                    .map(|it| it.split(end).next().unwrap().to_owned())
+                    .collect()
+            };
+            assert_eq!(between(&del, "FieldIndex=\"", "\""), gone, "{del}");
+            assert_eq!(between(&set, "<t:EmailAddress>", "<"), come, "{set}");
+            assert_eq!(
+                set.contains("<t:AppendToItemField>"),
+                !come.is_empty(),
+                "{set}"
+            );
+        }
+        // Without a key nobody can be taken out alone.
+        assert!(list_to_update_field_xml("Pals", &[], &[typed("", "x@example.org")]).is_err());
+    }
+
+    /// Who is in a list now is read before it is written, over the version the user saw.
+    #[tokio::test]
+    async fn a_renamed_list_keeps_its_members() {
+        let mut server = Server::new_async().await;
+        let read = server.mock("POST", "/").expect(1);
+        let read = read.match_body(mockito::Matcher::Regex("<m:GetItem>".into()));
+        let read = read.with_body(in_answer("GetItemResponse", LIST));
+        let read = read.create_async().await;
+        let written = server.mock("POST", "/").expect(1);
+        let written = written.match_body(mockito::Matcher::Regex(
+            r#"NeverOverwrite(?s:.*)Id="C1" ChangeKey="CK1"(?s:.*)<t:Updates>\s*<t:SetItemField>\s*<t:FieldURI FieldURI="contacts:DisplayName"/>(?s:[^M]*)</t:Updates>"#.into(),
+        ));
+        let written = written.with_body(answer("UpdateItemResponse", "NoError", "CK2"));
+        let written = written.create_async().await;
+        let list = Contact {
+            members: Some(listed().to_vec()),
+            ..contact_seen_as(Some("CK1"))
+        };
+        let saved = update_contact(&client_for(&server), &list).await.unwrap();
+        read.assert_async().await;
+        written.assert_async().await;
+        assert_eq!(saved.members, list.members);
     }
 
     #[tokio::test]
