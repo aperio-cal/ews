@@ -1287,13 +1287,6 @@ fn combine_date_time(date: Option<NaiveDate>, time: Option<NaiveTime>) -> Option
     ))
 }
 
-fn first_absolute_reminder(reminders: &[cal_core::Reminder]) -> Option<DateTime<Utc>> {
-    reminders.iter().find_map(|r| match &r.kind {
-        cal_core::ReminderKind::Absolute { at } => Some(*at),
-        _ => None,
-    })
-}
-
 /// The one reminder an Exchange task carries, as the write sends it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TaskReminder {
@@ -1310,23 +1303,16 @@ enum TaskReminder {
     Off,
 }
 
-/// The first fixed time wins, else "at the due date"; any other relative
-/// reminder has no place in Exchange's single field and is not sent.
+/// The first of them that Exchange's single field can hold: a fixed time, or "at the due
+/// date". Any other relative one is not sent; Aperio keeps what does not arrive itself (the
+/// manifest's `tasks.reminders`).
 fn task_reminder(reminders: &[cal_core::Reminder]) -> TaskReminder {
-    if let Some(at) = first_absolute_reminder(reminders) {
-        return TaskReminder::At(at);
-    }
-    let at_due = reminders.iter().any(|r| {
-        matches!(
-            r.kind,
-            cal_core::ReminderKind::Relative { minutes_before: 0 }
-        )
+    let held = reminders.iter().find_map(|reminder| match reminder.kind {
+        cal_core::ReminderKind::Absolute { at } => Some(TaskReminder::At(at)),
+        cal_core::ReminderKind::Relative { minutes_before: 0 } => Some(TaskReminder::AtDue),
+        _ => None,
     });
-    if at_due {
-        TaskReminder::AtDue
-    } else {
-        TaskReminder::Off
-    }
+    held.unwrap_or(TaskReminder::Off)
 }
 
 fn push_set_task_string(out: &mut String, field_uri: &str, tag: &str, value: &str) {
@@ -2031,18 +2017,17 @@ mod tests {
     }
 
     #[test]
-    fn a_fixed_time_wins_and_other_relative_reminders_stay_out() {
+    fn the_first_that_fits_is_sent() {
         let at = DateTime::parse_from_rfc3339("2026-12-17T07:00:00Z")
             .unwrap()
             .with_timezone(&Utc);
         let reminder = |kind| cal_core::Reminder { kind, sound: None };
-        assert_eq!(
-            task_reminder(&[
-                reminder(ReminderKind::Relative { minutes_before: 0 }),
-                reminder(ReminderKind::Absolute { at }),
-            ]),
-            TaskReminder::At(at)
-        );
+        let at_due = reminder(ReminderKind::Relative { minutes_before: 0 });
+        let fixed = reminder(ReminderKind::Absolute { at });
+        // Aperio keeps the second one itself, and rings by both.
+        let sent = task_reminder(&[at_due.clone(), fixed.clone()]);
+        assert_eq!(sent, TaskReminder::AtDue);
+        assert_eq!(task_reminder(&[fixed, at_due]), TaskReminder::At(at));
         // Exchange's one field cannot hold "30 minutes before due".
         assert_eq!(
             task_reminder(&[reminder(ReminderKind::Relative { minutes_before: 30 })]),

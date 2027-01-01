@@ -2863,10 +2863,10 @@ mod tests {
                 at("2026-11-02T10:00:00Z")
             },
             all_day,
-            recurrence: Some(EventRecurrence {
-                rrule: "FREQ=WEEKLY;BYDAY=MO;COUNT=6".into(),
-                exceptions: deleted,
-            }),
+            recurrence: Some(EventRecurrence::new(
+                "FREQ=WEEKLY;BYDAY=MO;COUNT=6".into(),
+                deleted,
+            )),
             tzid: if all_day {
                 None
             } else {
@@ -3331,10 +3331,10 @@ mod tests {
             let event = NewEvent {
                 start: slots[0],
                 end: slots[0] + hours(14),
-                recurrence: Some(EventRecurrence {
-                    rrule: "FREQ=DAILY;COUNT=6".into(),
-                    exceptions: deleted.clone(),
-                }),
+                recurrence: Some(EventRecurrence::new(
+                    "FREQ=DAILY;COUNT=6".into(),
+                    deleted.clone(),
+                )),
                 ..with_changed(deleted, rows.into_iter().flatten().collect())
             };
             run(&fake, event).await.unwrap();

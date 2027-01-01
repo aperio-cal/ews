@@ -827,9 +827,18 @@ mod tests {
     #[test]
     fn the_manifest_says_exchange_keeps_one_reminder_before_the_start() {
         let reminders = manifest().reminders;
-        assert!(reminders.one_before_start);
+        assert!(reminders.only_one);
         assert!(!reminders.after_start);
         assert!(!reminders.before_end);
+        assert!(!reminders.fixed_time);
+    }
+
+    /// A task has one at a fixed time or when it is due, and no minutes before it.
+    #[test]
+    fn the_manifest_says_what_a_task_keeps_of_reminders() {
+        let reminders = manifest().tasks.reminders;
+        assert!(reminders.only_one && reminders.at_start && reminders.fixed_time);
+        assert!(!reminders.before_start && !reminders.sounds);
     }
 
     #[test]

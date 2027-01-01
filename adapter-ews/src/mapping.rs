@@ -41,12 +41,13 @@ use serde::{Deserialize, Serialize};
 
 use cal_core::event_diff::EventField;
 use cal_core::{
-    AttendeeStatus, Calendar, Event, EventRecurrence, FreeBusy, FreeBusySlot, Reminder,
+    AttendeeStatus, Calendar, DateRange, Event, EventRecurrence, FreeBusy, FreeBusySlot, Reminder,
     ReminderKind,
 };
 use ical_mapping::zone_definitions::device_zone;
 
 use crate::error::{EwsError, EwsResult};
+use crate::soap::FREE_BUSY_STEP;
 use crate::windows_tz::ServerTimeZones;
 
 /// One calendar folder pulled from a `FindFolder` response.
@@ -1597,37 +1598,79 @@ fn parse_availability_datetime(s: &str) -> Option<DateTime<Utc>> {
     None
 }
 
+/// What `GetUserAvailability` said of one mailbox.
+#[derive(Default)]
+struct AskedMailbox {
+    /// Turned away, as one it does not know or may not tell of.
+    is_refused: bool,
+    /// How much of it you may see (`FreeBusyViewType`).
+    view: String,
+    /// One digit for every half hour asked about ([`FREE_BUSY_STEP`]).
+    merged: String,
+    /// It says of some time that it does not know.
+    has_gaps: bool,
+    busy: Vec<FreeBusySlot>,
+}
+
+impl AskedMailbox {
+    /// When it is busy in the time `asked` about; `None` where nothing is known of it.
+    fn slots(mut self, asked: DateRange) -> Option<Vec<FreeBusySlot>> {
+        if self.is_refused || matches!(self.view.as_str(), "" | "None") {
+            return None;
+        }
+        // No single event then, only whether it is free.
+        if self.view == "MergedOnly" {
+            let mut at = asked.start;
+            for digit in self.merged.chars() {
+                let end = at + FREE_BUSY_STEP;
+                match digit {
+                    '0' => {}
+                    '1'..='3' => self.busy.push(FreeBusySlot { start: at, end }),
+                    _ => self.has_gaps = true,
+                }
+                at = end;
+            }
+            self.has_gaps |= at < asked.end;
+        }
+        // One busy time is known, whatever else is not.
+        (!self.has_gaps || !self.busy.is_empty()).then_some(self.busy)
+    }
+}
+
 /// Parse a `GetUserAvailabilityResponse` into one [`FreeBusy`] per
-/// requested address.
+/// requested address. `asked` is the time asked about.
 ///
 /// EWS returns a `FreeBusyResponseArray` with one `FreeBusyResponse`
 /// per mailbox **in request order** — the address itself is never
 /// echoed back, so we map results to `emails` by position. Each
 /// response carries a `FreeBusyView` whose `CalendarEventArray` lists
-/// the mailbox's busy blocks (`StartTime`/`EndTime`/`BusyType`).
+/// the mailbox's busy blocks (`StartTime`/`EndTime`/`BusyType`), or
+/// only `MergedFreeBusy` where you may not see more.
 ///
-/// Tolerance is deliberate: a mailbox we aren't allowed to see (or
-/// that doesn't resolve) comes back as a `ResponseMessage` tagged
-/// `Error` with no `CalendarEventArray`. Rather than abort the whole
-/// query, that mailbox simply yields an empty slot list — "availability
-/// unknown" — matching the graceful-degradation contract the other
-/// providers honour. Genuine transport faults are caught earlier by
-/// the HTTP status check; this parser is fed the raw body without the
-/// per-message fault check so partial results survive.
+/// A mailbox we aren't allowed to see (or that doesn't resolve) comes
+/// back as a `ResponseMessage` tagged `Error`. Rather than abort the
+/// whole query, nothing is known of that one. Genuine transport faults
+/// are caught earlier by the HTTP status check; this parser is fed the
+/// raw body without the per-message fault check so partial results
+/// survive.
 ///
-/// `BusyType` values `Free` and `NoData` are dropped; everything else
-/// (`Busy`, `Tentative`, `OOF`, `WorkingElsewhere`) counts as a busy
-/// slot.
-pub fn parse_get_user_availability(xml: &str, emails: &[&str]) -> EwsResult<Vec<FreeBusy>> {
-    // One slot list per requested mailbox, filled by position.
-    let mut per_mailbox: Vec<Vec<FreeBusySlot>> = vec![Vec::new(); emails.len()];
+/// Every `BusyType` but `Free` and `NoData` (`Busy`, `Tentative`, `OOF`,
+/// `WorkingElsewhere`) counts as a busy slot.
+pub fn parse_get_user_availability(
+    xml: &str,
+    emails: &[&str],
+    asked: DateRange,
+) -> EwsResult<Vec<FreeBusy>> {
+    // One per requested mailbox, filled by position.
+    let mut mailboxes: Vec<AskedMailbox> = Vec::new();
+    mailboxes.resize_with(emails.len(), AskedMailbox::default);
 
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(true);
     let mut buf = Vec::new();
 
-    // -1 until the first `<m:FreeBusyResponse>` bumps it to 0.
-    let mut idx: isize = -1;
+    // How many `<m:FreeBusyResponse>` began.
+    let mut begun = 0usize;
     let mut in_event = false;
     let mut start: Option<DateTime<Utc>> = None;
     let mut end: Option<DateTime<Utc>> = None;
@@ -1635,11 +1678,22 @@ pub fn parse_get_user_availability(xml: &str, emails: &[&str]) -> EwsResult<Vec<
     let mut text_target: Option<&'static str> = None;
 
     loop {
-        match reader.read_event_into(&mut buf) {
-            Ok(XmlEvent::Start(e)) => {
+        let event = reader.read_event_into(&mut buf);
+        let event = event.map_err(|err| EwsError::Protocol(format!("xml parse: {err}")))?;
+        let mailbox = begun.checked_sub(1).and_then(|at| mailboxes.get_mut(at));
+        match event {
+            XmlEvent::Start(e) => {
                 let local = e.local_name().as_ref().to_ascii_lowercase();
                 match local.as_slice() {
-                    b"freebusyresponse" => idx += 1,
+                    b"freebusyresponse" => begun += 1,
+                    b"responsemessage" => {
+                        let class = e.try_get_attribute("ResponseClass").ok().flatten();
+                        if let (Some(mailbox), Some(class)) = (mailbox, class) {
+                            mailbox.is_refused |= class.value.as_ref() == b"Error";
+                        }
+                    }
+                    b"freebusyviewtype" => text_target = Some("view"),
+                    b"mergedfreebusy" => text_target = Some("merged"),
                     b"calendarevent" => {
                         in_event = true;
                         start = None;
@@ -1652,28 +1706,33 @@ pub fn parse_get_user_availability(xml: &str, emails: &[&str]) -> EwsResult<Vec<
                     _ => {}
                 }
             }
-            Ok(XmlEvent::Text(t)) => {
+            XmlEvent::Text(t) => {
                 if let Some(target) = text_target {
                     let s = t.unescape().map(|c| c.to_string()).unwrap_or_default();
-                    match target {
-                        "start" => start = parse_availability_datetime(&s),
-                        "end" => end = parse_availability_datetime(&s),
-                        "busy" => busy_type.push_str(s.trim()),
+                    match (target, mailbox) {
+                        ("start", _) => start = parse_availability_datetime(&s),
+                        ("end", _) => end = parse_availability_datetime(&s),
+                        ("busy", _) => busy_type.push_str(s.trim()),
+                        ("view", Some(mailbox)) => mailbox.view.push_str(s.trim()),
+                        ("merged", Some(mailbox)) => mailbox.merged.push_str(s.trim()),
                         _ => {}
                     }
                 }
             }
-            Ok(XmlEvent::End(e)) => {
+            XmlEvent::End(e) => {
                 let local = e.local_name().as_ref().to_ascii_lowercase();
                 text_target = None;
                 if local.as_slice() == b"calendarevent" {
                     in_event = false;
-                    let busy = !matches!(busy_type.as_str(), "Free" | "NoData" | "");
-                    if busy {
-                        if let (Some(s), Some(en)) = (start, end) {
-                            if idx >= 0 && (idx as usize) < per_mailbox.len() {
-                                per_mailbox[idx as usize].push(FreeBusySlot { start: s, end: en });
+                    if let Some(mailbox) = mailbox {
+                        match (busy_type.as_str(), start, end) {
+                            ("Free" | "", ..) => {}
+                            ("NoData", ..) => mailbox.has_gaps = true,
+                            (_, Some(start), Some(end)) => {
+                                mailbox.busy.push(FreeBusySlot { start, end });
                             }
+                            // Busy at a time that cannot be read.
+                            _ => mailbox.has_gaps = true,
                         }
                     }
                     start = None;
@@ -1681,8 +1740,7 @@ pub fn parse_get_user_availability(xml: &str, emails: &[&str]) -> EwsResult<Vec<
                     busy_type.clear();
                 }
             }
-            Ok(XmlEvent::Eof) => break,
-            Err(err) => return Err(EwsError::Protocol(format!("xml parse: {err}"))),
+            XmlEvent::Eof => break,
             _ => {}
         }
         buf.clear();
@@ -1690,10 +1748,10 @@ pub fn parse_get_user_availability(xml: &str, emails: &[&str]) -> EwsResult<Vec<
 
     Ok(emails
         .iter()
-        .zip(per_mailbox)
-        .map(|(email, slots)| FreeBusy {
+        .zip(mailboxes)
+        .map(|(email, mailbox)| FreeBusy {
             email: (*email).to_string(),
-            slots,
+            slots: mailbox.slots(asked),
         })
         .collect())
 }
@@ -1797,10 +1855,10 @@ pub fn to_event(item: ParsedItem, calendar_id: &str) -> EwsResult<Event> {
         for o in &item.modified_occurrences {
             exceptions.push(anchor(o.original_start));
         }
-        EventRecurrence {
-            rrule: spelled_end(r.to_rrule(), &r.range, start, item.is_all_day, tzid),
+        EventRecurrence::new(
+            spelled_end(r.to_rrule(), &r.range, start, item.is_all_day, tzid),
             exceptions,
-        }
+        )
     });
 
     // Attendees → editable flat list ("Name <email>" / bare) + RSVP state,
@@ -5421,8 +5479,8 @@ mod tests {
     fn parses_get_user_availability_busy_blocks_by_mailbox_order() {
         // Two mailboxes, in request order. The first has a busy and a
         // tentative block (both count) plus a Free block (dropped); the
-        // second errored (no CalendarEventArray) and must degrade to an
-        // empty slot list rather than abort the whole parse.
+        // second errored (no CalendarEventArray): nothing is known of it,
+        // which does not abort the whole parse.
         let xml = r#"<?xml version="1.0"?>
 <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"
             xmlns:m="http://schemas.microsoft.com/exchange/services/2006/messages"
@@ -5466,27 +5524,97 @@ mod tests {
   </s:Body>
 </s:Envelope>"#;
         let emails = ["alice@example.com", "ghost@example.com"];
-        let fb = parse_get_user_availability(xml, &emails).expect("parse availability");
+        let asked = DateRange::new(
+            "2026-06-01T00:00:00Z".parse().unwrap(),
+            "2026-06-02T00:00:00Z".parse().unwrap(),
+        );
+        let fb = parse_get_user_availability(xml, &emails, asked).expect("parse availability");
         assert_eq!(fb.len(), 2);
         // First mailbox: Busy + Tentative kept, Free dropped → 2 slots,
         // mapped to the address by position.
         assert_eq!(fb[0].email, "alice@example.com");
-        assert_eq!(fb[0].slots.len(), 2);
+        let busy = fb[0].slots.as_ref().unwrap();
+        assert_eq!(busy.len(), 2);
         assert_eq!(
-            fb[0].slots[0].start,
+            busy[0].start,
             "2026-06-01T09:00:00Z".parse::<DateTime<Utc>>().unwrap()
         );
         assert_eq!(
-            fb[0].slots[0].end,
+            busy[0].end,
             "2026-06-01T10:00:00Z".parse::<DateTime<Utc>>().unwrap()
         );
         assert_eq!(
-            fb[0].slots[1].start,
+            busy[1].start,
             "2026-06-01T12:00:00Z".parse::<DateTime<Utc>>().unwrap()
         );
-        // Second mailbox errored → empty, but still present and labelled.
+        // Second mailbox errored → nothing is known of it, but still present and labelled.
         assert_eq!(fb[1].email, "ghost@example.com");
-        assert!(fb[1].slots.is_empty());
+        assert_eq!(fb[1].slots, None);
+    }
+
+    /// What one mailbox is found to be by what its `FreeBusyView` has: how many busy times,
+    /// or that nothing is known.
+    #[test]
+    fn a_mailbox_of_which_nothing_is_known_is_not_free() {
+        let event = |kind: &str| {
+            format!(
+                "<t:CalendarEventArray><t:CalendarEvent>\
+                 <t:StartTime>2026-06-01T09:00:00</t:StartTime>\
+                 <t:EndTime>2026-06-01T10:00:00</t:EndTime>\
+                 <t:BusyType>{kind}</t:BusyType></t:CalendarEvent></t:CalendarEventArray>"
+            )
+        };
+        let view = |kind: &str| format!("<t:FreeBusyViewType>{kind}</t:FreeBusyViewType>");
+        let merged = |digits: &str| {
+            let digits = format!("<t:MergedFreeBusy>{digits}</t:MergedFreeBusy>");
+            view("MergedOnly") + &digits
+        };
+        let asked = DateRange::new(
+            "2026-06-01T08:00:00Z".parse().unwrap(),
+            "2026-06-01T10:00:00Z".parse().unwrap(),
+        );
+        let read = |mailboxes: &str| {
+            let xml = format!(
+                "<m:GetUserAvailabilityResponse xmlns:m='m' xmlns:t='t'><m:FreeBusyResponseArray>\
+                 {mailboxes}</m:FreeBusyResponseArray></m:GetUserAvailabilityResponse>"
+            );
+            let read = parse_get_user_availability(&xml, &["bob@example.com"], asked);
+            read.unwrap().remove(0).slots
+        };
+        for (view, busy) in [
+            (view("Detailed"), Some(0)),
+            (view("FreeBusy") + &event("Free"), Some(0)),
+            (view("FreeBusy") + &event("WorkingElsewhere"), Some(1)),
+            (view("FreeBusy") + &event("NoData"), None),
+            (view("None"), None),
+            (String::new(), None),
+            (merged("0000"), Some(0)),
+            (merged("0123"), Some(3)),
+            (merged("4444"), None),
+            (merged("4424"), Some(1)),
+            (merged(""), None),
+            (merged("000"), None),
+            (merged("020"), Some(1)),
+            (view("MergedOnly"), None),
+        ] {
+            let found = read(&format!(
+                "<m:FreeBusyResponse><m:ResponseMessage ResponseClass='Success'/>\
+                 <m:FreeBusyView>{view}</m:FreeBusyView></m:FreeBusyResponse>"
+            ));
+            assert_eq!(found.map(|slots| slots.len()), busy, "{view}");
+        }
+        // The third half hour asked about.
+        let found = read(&format!(
+            "<m:FreeBusyResponse><m:FreeBusyView>{}</m:FreeBusyView></m:FreeBusyResponse>",
+            merged("0020")
+        ));
+        let slot = FreeBusySlot {
+            start: "2026-06-01T09:00:00Z".parse().unwrap(),
+            end: "2026-06-01T09:30:00Z".parse().unwrap(),
+        };
+        assert_eq!(found, Some(vec![slot]));
+        // Nothing was said of it at all.
+        assert_eq!(read(""), None);
     }
 
     #[test]
@@ -5844,10 +5972,10 @@ mod tests {
     #[test]
     fn new_event_to_calendar_item_xml_emits_start_time_zone_for_zoned_master() {
         let mut ev = new_event_min("OAGDU");
-        ev.recurrence = Some(EventRecurrence {
-            rrule: "FREQ=MONTHLY;BYDAY=2SU".into(),
-            exceptions: Vec::new(),
-        });
+        ev.recurrence = Some(EventRecurrence::new(
+            "FREQ=MONTHLY;BYDAY=2SU".into(),
+            Vec::new(),
+        ));
         ev.tzid = Some("America/New_York".into());
         ev.end_tzid = ev.tzid.clone();
         let xml = new_event_to_calendar_item_xml(&ev).unwrap();
@@ -5887,10 +6015,7 @@ mod tests {
             start: "2026-05-20T08:00:00Z".parse().unwrap(),
             end: "2026-05-20T09:00:00Z".parse().unwrap(),
             all_day: false,
-            recurrence: Some(EventRecurrence {
-                rrule: "FREQ=WEEKLY".into(),
-                exceptions: Vec::new(),
-            }),
+            recurrence: Some(EventRecurrence::new("FREQ=WEEKLY".into(), Vec::new())),
             tzid: tzid.map(str::to_string),
             end_tzid: tzid.map(str::to_string),
             color_label: None,
@@ -5928,10 +6053,7 @@ mod tests {
             ("America/Scoresbysund", "America/Scoresbysund other-clock"),
         ] {
             let mut create = new_event_min("Zoned");
-            create.recurrence = Some(EventRecurrence {
-                rrule: "FREQ=WEEKLY".into(),
-                exceptions: Vec::new(),
-            });
+            create.recurrence = Some(EventRecurrence::new("FREQ=WEEKLY".into(), Vec::new()));
             create.tzid = Some(tzid.into());
             create.end_tzid = create.tzid.clone();
             let want = refused(cal_core::WriteRefusal::SeriesZoneNotStorable, detail);
@@ -5953,10 +6075,10 @@ mod tests {
         ];
         for (tzid, windows) in cases {
             let mut create = new_event_min("Zoned");
-            create.recurrence = Some(EventRecurrence {
-                rrule: "FREQ=MONTHLY;BYDAY=2SU".into(),
-                exceptions: Vec::new(),
-            });
+            create.recurrence = Some(EventRecurrence::new(
+                "FREQ=MONTHLY;BYDAY=2SU".into(),
+                Vec::new(),
+            ));
             create.tzid = Some(tzid.into());
             create.end_tzid = create.tzid.clone();
             let xml = new_event_to_calendar_item_xml(&create).unwrap();
@@ -5995,10 +6117,10 @@ mod tests {
             create.all_day = true;
             create.start = "2026-10-18T22:00:00Z".parse().unwrap();
             create.end = "2026-10-19T22:00:00Z".parse().unwrap();
-            create.recurrence = Some(EventRecurrence {
-                rrule: "FREQ=WEEKLY;BYDAY=MO".into(),
-                exceptions: Vec::new(),
-            });
+            create.recurrence = Some(EventRecurrence::new(
+                "FREQ=WEEKLY;BYDAY=MO".into(),
+                Vec::new(),
+            ));
             create.tzid = Some(tzid.into());
             create.end_tzid = create.tzid.clone();
             let xml = new_event_to_calendar_item_xml(&create).unwrap();
@@ -6038,10 +6160,7 @@ mod tests {
         let server = ServerTimeZones::new(["w. europe standard time", "UTC"]);
         let written = |tzid: &str, zones: Option<&ServerTimeZones>| {
             let mut create = new_event_min("Zoned");
-            create.recurrence = Some(EventRecurrence {
-                rrule: "FREQ=WEEKLY".into(),
-                exceptions: Vec::new(),
-            });
+            create.recurrence = Some(EventRecurrence::new("FREQ=WEEKLY".into(), Vec::new()));
             create.tzid = Some(tzid.into());
             create.end_tzid = create.tzid.clone();
             let xml = new_event_to_calendar_item_xml_on(&create, zones);
@@ -6145,10 +6264,7 @@ mod tests {
             start: "2026-05-20T08:00:00Z".parse().unwrap(),
             end: "2026-05-20T09:00:00Z".parse().unwrap(),
             all_day: false,
-            recurrence: Some(EventRecurrence {
-                rrule: "FREQ=WEEKLY".into(),
-                exceptions: Vec::new(),
-            }),
+            recurrence: Some(EventRecurrence::new("FREQ=WEEKLY".into(), Vec::new())),
             tzid: Some("Europe/Berlin".into()),
             end_tzid: Some("Europe/Berlin".into()),
             color_label: None,
@@ -6787,12 +6903,7 @@ mod tests {
             reminders: quarter_hour(),
             ..saved_single("Standup")
         };
-        let weekly = |rrule: &str| {
-            Some(EventRecurrence {
-                rrule: rrule.into(),
-                exceptions: Vec::new(),
-            })
-        };
+        let weekly = |rrule: &str| Some(EventRecurrence::new(rrule.into(), Vec::new()));
         let variants: Vec<(&str, Event)> = vec![
             ("unchanged", base.clone()),
             (
@@ -7323,10 +7434,7 @@ mod tests {
             (
                 "daily",
                 Event {
-                    recurrence: Some(EventRecurrence {
-                        rrule: "FREQ=DAILY".into(),
-                        exceptions: Vec::new(),
-                    }),
+                    recurrence: Some(EventRecurrence::new("FREQ=DAILY".into(), Vec::new())),
                     tzid: Some("Europe/Berlin".into()),
                     end_tzid: Some("Europe/Berlin".into()),
                     ..before.clone()
@@ -7339,10 +7447,7 @@ mod tests {
                 // rule as built stays (decision 241).
                 "zone only",
                 Event {
-                    recurrence: Some(EventRecurrence {
-                        rrule: "FREQ=WEEKLY".into(),
-                        exceptions: Vec::new(),
-                    }),
+                    recurrence: Some(EventRecurrence::new("FREQ=WEEKLY".into(), Vec::new())),
                     tzid: Some("America/New_York".into()),
                     end_tzid: Some("America/New_York".into()),
                     ..before.clone()
@@ -7395,10 +7500,10 @@ mod tests {
     fn a_series_moved_to_another_day_rewrites_its_rule() {
         let weekly = zoned_master(Some("Europe/Berlin"));
         let ten_days = Event {
-            recurrence: Some(EventRecurrence {
-                rrule: "FREQ=DAILY;COUNT=10".into(),
-                exceptions: Vec::new(),
-            }),
+            recurrence: Some(EventRecurrence::new(
+                "FREQ=DAILY;COUNT=10".into(),
+                Vec::new(),
+            )),
             tzid: Some("Europe/Berlin".into()),
             end_tzid: Some("Europe/Berlin".into()),
             ..zoned_master(Some("Europe/Berlin"))
@@ -7555,10 +7660,10 @@ mod tests {
     fn a_kept_rule_under_a_start_that_stays_is_left_as_the_server_has_it() {
         let opened = zoned_master(Some("Europe/Berlin"));
         let server = Event {
-            recurrence: Some(EventRecurrence {
-                rrule: "FREQ=WEEKLY;COUNT=5".into(),
-                exceptions: Vec::new(),
-            }),
+            recurrence: Some(EventRecurrence::new(
+                "FREQ=WEEKLY;COUNT=5".into(),
+                Vec::new(),
+            )),
             tzid: Some("Europe/Berlin".into()),
             end_tzid: Some("Europe/Berlin".into()),
             ..opened.clone()
@@ -7588,10 +7693,7 @@ mod tests {
     fn a_changed_rule_on_a_start_the_server_moved_brings_the_slot_along() {
         let (opened, server) = series_moved_elsewhere();
         let mut daily = Event {
-            recurrence: Some(EventRecurrence {
-                rrule: "FREQ=DAILY".into(),
-                exceptions: Vec::new(),
-            }),
+            recurrence: Some(EventRecurrence::new("FREQ=DAILY".into(), Vec::new())),
             tzid: Some("Europe/Berlin".into()),
             end_tzid: Some("Europe/Berlin".into()),
             ..opened.clone()
@@ -7656,10 +7758,10 @@ mod tests {
     fn a_kept_rule_is_the_servers_when_the_slot_takes_it_along() {
         let opened = zoned_master(Some("Europe/Berlin"));
         let server = Event {
-            recurrence: Some(EventRecurrence {
-                rrule: "FREQ=WEEKLY;COUNT=5".into(),
-                exceptions: Vec::new(),
-            }),
+            recurrence: Some(EventRecurrence::new(
+                "FREQ=WEEKLY;COUNT=5".into(),
+                Vec::new(),
+            )),
             tzid: Some("Europe/Berlin".into()),
             end_tzid: Some("Europe/Berlin".into()),
             ..opened.clone()
@@ -7728,10 +7830,7 @@ mod tests {
     fn a_kept_rules_zone_is_the_servers() {
         let opened = zoned_master(Some("Europe/Berlin"));
         let server = Event {
-            recurrence: Some(EventRecurrence {
-                rrule: "FREQ=WEEKLY".into(),
-                exceptions: Vec::new(),
-            }),
+            recurrence: Some(EventRecurrence::new("FREQ=WEEKLY".into(), Vec::new())),
             tzid: Some("America/New_York".into()),
             end_tzid: Some("America/New_York".into()),
             ..opened.clone()
@@ -7766,10 +7865,7 @@ mod tests {
             ..saved_single("Standup")
         };
         let server = Event {
-            recurrence: Some(EventRecurrence {
-                rrule: "FREQ=WEEKLY".into(),
-                exceptions: Vec::new(),
-            }),
+            recurrence: Some(EventRecurrence::new("FREQ=WEEKLY".into(), Vec::new())),
             ..opened.clone()
         };
         let mut moved = Event {
@@ -7808,10 +7904,7 @@ mod tests {
     fn a_rule_change_carries_the_zone_even_when_the_time_stands_still() {
         let before = zoned_master(Some("Europe/Berlin"));
         let edit = Event {
-            recurrence: Some(EventRecurrence {
-                rrule: "FREQ=DAILY".into(),
-                exceptions: Vec::new(),
-            }),
+            recurrence: Some(EventRecurrence::new("FREQ=DAILY".into(), Vec::new())),
             tzid: Some("Europe/Berlin".into()),
             end_tzid: Some("Europe/Berlin".into()),
             ..before.clone()
@@ -11147,10 +11240,7 @@ mod tests {
         ev.all_day = true;
         ev.start = midnight_on("2026-10-19", device);
         ev.end = midnight_on("2026-10-20", device);
-        ev.recurrence = Some(EventRecurrence {
-            rrule: rrule.into(),
-            exceptions: Vec::new(),
-        });
+        ev.recurrence = Some(EventRecurrence::new(rrule.into(), Vec::new()));
         ev
     }
 
@@ -11205,10 +11295,7 @@ mod tests {
             let mut ev = new_event_min("Weekly");
             ev.start = start.parse().unwrap();
             ev.end = ev.start + chrono::Duration::minutes(30);
-            ev.recurrence = Some(EventRecurrence {
-                rrule: "FREQ=WEEKLY".into(),
-                exceptions: Vec::new(),
-            });
+            ev.recurrence = Some(EventRecurrence::new("FREQ=WEEKLY".into(), Vec::new()));
             ev.tzid = Some(tzid.into());
             ev.end_tzid = ev.tzid.clone();
             let xml = new_event_to_calendar_item_xml_in(&ev, None, &device).unwrap();
@@ -11225,10 +11312,7 @@ mod tests {
         let mut ev = new_event_min("Weekly");
         ev.start = "2026-10-18T23:30:00Z".parse().unwrap();
         ev.end = "2026-10-19T00:00:00Z".parse().unwrap();
-        ev.recurrence = Some(EventRecurrence {
-            rrule: "FREQ=WEEKLY".into(),
-            exceptions: Vec::new(),
-        });
+        ev.recurrence = Some(EventRecurrence::new("FREQ=WEEKLY".into(), Vec::new()));
         let xml = new_event_to_calendar_item_xml_in(&ev, None, &crate::test_zone("Europe/Berlin"))
             .unwrap();
         assert_eq!(element(&xml, "StartDate"), "2026-10-18");
@@ -11363,10 +11447,7 @@ mod tests {
         let mut ev = new_event_min("Weekly");
         ev.start = "2026-10-18T23:00:00Z".parse().unwrap();
         ev.end = "2026-10-18T23:30:00Z".parse().unwrap();
-        ev.recurrence = Some(EventRecurrence {
-            rrule: "FREQ=WEEKLY".into(),
-            exceptions: Vec::new(),
-        });
+        ev.recurrence = Some(EventRecurrence::new("FREQ=WEEKLY".into(), Vec::new()));
         ev.tzid = Some("Asia/Tokyo".into());
         ev.end_tzid = ev.tzid.clone();
         match new_event_to_calendar_item_xml_in(
@@ -11412,10 +11493,7 @@ mod tests {
         ev.all_day = true;
         ev.start = midnight_on("2026-10-19", device);
         ev.end = midnight_on("2026-10-20", device);
-        ev.recurrence = Some(EventRecurrence {
-            rrule: rrule.into(),
-            exceptions: Vec::new(),
-        });
+        ev.recurrence = Some(EventRecurrence::new(rrule.into(), Vec::new()));
         ev
     }
 
@@ -11821,10 +11899,10 @@ mod tests {
             let mut before = timed_series(start, "FREQ=WEEKLY", tzid);
             before.recurrence = None;
             let mut edit = before.clone();
-            edit.recurrence = Some(EventRecurrence {
-                rrule: "FREQ=WEEKLY;COUNT=3".into(),
-                exceptions: Vec::new(),
-            });
+            edit.recurrence = Some(EventRecurrence::new(
+                "FREQ=WEEKLY;COUNT=3".into(),
+                Vec::new(),
+            ));
             edit.tzid = Some(tzid.into());
             edit.end_tzid = edit.tzid.clone();
             let (set, del) = saved(&edit, &before, &StoredZones::utc(), EventIdKind::Single);
@@ -12773,10 +12851,7 @@ mod tests {
         let mut ev = new_event_min("Daily");
         ev.start = start.parse().unwrap();
         ev.end = ev.start + chrono::Duration::hours(1);
-        ev.recurrence = Some(EventRecurrence {
-            rrule: rrule.into(),
-            exceptions: Vec::new(),
-        });
+        ev.recurrence = Some(EventRecurrence::new(rrule.into(), Vec::new()));
         ev.tzid = tzid.map(str::to_string);
         ev.end_tzid = ev.tzid.clone();
         let xml = new_event_to_calendar_item_xml_in(&ev, None, &crate::test_zone("Europe/Berlin"))
@@ -12859,10 +12934,7 @@ mod tests {
         ev.tzid = Some("Europe/Berlin".into());
         ev.end_tzid = ev.tzid.clone();
         let mut write = |rule: &str| {
-            ev.recurrence = Some(EventRecurrence {
-                rrule: rule.into(),
-                exceptions: Vec::new(),
-            });
+            ev.recurrence = Some(EventRecurrence::new(rule.into(), Vec::new()));
             new_event_to_calendar_item_xml_in(&ev, None, &crate::test_zone("Europe/Berlin"))
         };
         assert_eq!(
@@ -13692,10 +13764,7 @@ mod tests {
 
     fn new_series_in(start: Option<&str>, end: Option<&str>) -> NewEvent {
         NewEvent {
-            recurrence: Some(EventRecurrence {
-                rrule: "FREQ=WEEKLY".into(),
-                exceptions: Vec::new(),
-            }),
+            recurrence: Some(EventRecurrence::new("FREQ=WEEKLY".into(), Vec::new())),
             ..new_in(start, end)
         }
     }
