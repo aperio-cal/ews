@@ -218,21 +218,7 @@ async fn read_members(
         .collect();
     for lists in lists.chunks_mut(100) {
         let ids: Vec<&str> = lists.iter().map(|list| list.item_id.as_str()).collect();
-        let answer = client
-            .post_soap_raw(get_contact_items(&ids, &[MEMBERS]))
-            .await?;
-        if let Err(err) = check_for_fault(&answer) {
-            let is_of_one = answer.contains("GetItemResponseMessage");
-            if !is_of_one || crate::busy_detail(&err).is_some() {
-                return Err(err);
-            }
-            tracing::warn!(%err, "Exchange does not say who is in a contact list");
-        }
-        let mut told: HashMap<String, Option<Vec<GroupMember>>> =
-            parse_find_contact_item_response(&answer)?
-                .into_iter()
-                .map(|list| (list.item_id, list.members))
-                .collect();
+        let mut told = members_of(client, &ids).await?;
         for list in lists {
             // Nobody in it would be something else.
             match told.remove(&list.item_id) {
@@ -242,6 +228,36 @@ async fn read_members(
         }
     }
     Ok(unread)
+}
+
+/// Who is in the lists `ids`, as far as Exchange says.
+async fn members_of(
+    client: &EwsClient,
+    ids: &[&str],
+) -> EwsResult<HashMap<String, Option<Vec<GroupMember>>>> {
+    let answer = client
+        .post_soap_raw(get_contact_items(ids, &[MEMBERS]))
+        .await?;
+    if let Err(err) = check_for_fault(&answer) {
+        let is_of_one = answer.contains("GetItemResponseMessage");
+        if !is_of_one || crate::busy_detail(&err).is_some() {
+            return Err(err);
+        }
+        tracing::warn!(%err, "Exchange does not say who is in a contact list");
+    }
+    let lists = parse_find_contact_item_response(&answer)?.into_iter();
+    Ok(lists.map(|list| (list.item_id, list.members)).collect())
+}
+
+/// Whether Exchange says by now who is in one of the lists `ids`, of which it did not before.
+pub async fn is_told_of(client: &EwsClient, ids: &[String]) -> EwsResult<bool> {
+    let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+    for ids in ids.chunks(100) {
+        if !members_of(client, ids).await?.is_empty() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Synthetic ContactList representing the corporate GAL. The id
