@@ -17,7 +17,7 @@
 //! different operation payloads. Response parsing happens in
 //! `mapping.rs` because the shape is operation-specific.
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 // Escapes the five reserved XML characters in a value substituted into an
 // envelope body (text or attribute).
 pub(crate) use quick_xml::escape::escape as escape_xml;
@@ -209,6 +209,9 @@ pub fn sync_folder_items_idonly(
     wrap(&body)
 }
 
+/// The span each digit of a merged free/busy answer stands for.
+pub(crate) const FREE_BUSY_STEP: TimeDelta = TimeDelta::minutes(30);
+
 /// SOAP body for `GetUserAvailabilityRequest` — query the free/busy
 /// schedule of one or more mailboxes over a time window.
 ///
@@ -229,6 +232,9 @@ pub fn sync_folder_items_idonly(
 /// response's `FreeBusyResponseArray` returns one `FreeBusyResponse`
 /// per mailbox **in the same order** (the address is not echoed back),
 /// so the parser maps results to addresses by position.
+///
+/// Where the mailbox lets you see less, the answer is one digit for every
+/// [`FREE_BUSY_STEP`] of the window.
 pub fn get_user_availability(emails: &[&str], start: DateTime<Utc>, end: DateTime<Utc>) -> String {
     // Naive (no `Z`): availability times are relative to the request's
     // time zone, which we pin to UTC below.
@@ -274,10 +280,11 @@ pub fn get_user_availability(emails: &[&str], start: DateTime<Utc>, end: DateTim
           <t:StartTime>{start_naive}</t:StartTime>
           <t:EndTime>{end_naive}</t:EndTime>
         </t:TimeWindow>
-        <t:MergedFreeBusyIntervalInMinutes>30</t:MergedFreeBusyIntervalInMinutes>
+        <t:MergedFreeBusyIntervalInMinutes>{step}</t:MergedFreeBusyIntervalInMinutes>
         <t:RequestedView>Detailed</t:RequestedView>
       </t:FreeBusyViewOptions>
     </m:GetUserAvailabilityRequest>"#,
+        step = FREE_BUSY_STEP.num_minutes(),
     );
     wrap(&body)
 }

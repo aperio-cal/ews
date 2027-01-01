@@ -3424,10 +3424,7 @@ mod server_zone_tests {
             start: "2026-05-20T08:00:00Z".parse().unwrap(),
             end: "2026-05-20T09:00:00Z".parse().unwrap(),
             all_day: false,
-            recurrence: tzid.map(|_| EventRecurrence {
-                rrule: "FREQ=WEEKLY".into(),
-                exceptions: Vec::new(),
-            }),
+            recurrence: tzid.map(|_| EventRecurrence::new("FREQ=WEEKLY".into(), Vec::new())),
             tzid: tzid.map(str::to_string),
             end_tzid: tzid.map(str::to_string),
             color_label: None,
@@ -3909,10 +3906,10 @@ mod server_zone_tests {
             start: "2026-10-18T22:00:00Z".parse().unwrap(),
             end: "2026-10-19T22:00:00Z".parse().unwrap(),
             all_day: true,
-            recurrence: Some(EventRecurrence {
-                rrule: "FREQ=WEEKLY;BYDAY=MO".into(),
-                exceptions: Vec::new(),
-            }),
+            recurrence: Some(EventRecurrence::new(
+                "FREQ=WEEKLY;BYDAY=MO".into(),
+                Vec::new(),
+            )),
             tzid: Some("Europe/Berlin".into()),
             end_tzid: Some("Europe/Berlin".into()),
             color_label: None,

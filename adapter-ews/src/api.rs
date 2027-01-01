@@ -1570,8 +1570,9 @@ pub(crate) fn single_of(event: &Event) -> NewEvent {
 /// nothing, so the exception is still as it was.
 ///
 /// Created first, so a failure halfway leaves a duplicate rather than a gap.
-/// The delete sends no cancellation: the appointment still exists, it only
-/// moved. The move stands also where that fails; the event that comes back is
+/// Guests the single invites get a cancellation with the delete: they would
+/// have both otherwise. Anyone else hears nothing, as the appointment still
+/// exists and only moved. The move stands also where that fails; the event that comes back is
 /// the new single, and says that the exception is still there
 /// (`Event::original_left_in`). The host deletes it by itself then. An error
 /// instead would have it send the change again, and detach another single.
@@ -1588,7 +1589,8 @@ async fn detach_exception(
 ) -> EwsResult<Event> {
     let single = single_of(event);
     let mut created = create_event(client, &event.calendar_id, single, server_zones).await?;
-    let envelope = delete_calendar_item(&exception.item_id, exception.change_key.as_deref(), false);
+    let tells = event.send_invitations && !event.invites_by_file;
+    let envelope = delete_calendar_item(&exception.item_id, exception.change_key.as_deref(), tells);
     if let Err(err) = client.post_soap(envelope).await {
         tracing::warn!(
             occurrence = %event.id,
@@ -2326,9 +2328,9 @@ pub async fn respond_to_event(
 /// `GetUserAvailability`.
 ///
 /// Returns one [`FreeBusy`] per requested address, in request order;
-/// a mailbox we can't resolve or aren't permitted to see degrades to
-/// an empty slot list rather than failing the whole call (so adding
-/// one external attendee never blanks the availability of the rest).
+/// of a mailbox we can't resolve or aren't permitted to see nothing is
+/// known, which does not fail the whole call (so adding one external
+/// attendee never blanks the availability of the rest).
 /// We send the body through `EwsClient::post_soap_raw` — bypassing
 /// the per-message fault check — precisely so those partial errors
 /// survive into the tolerant parser.
@@ -2342,12 +2344,11 @@ pub async fn query_free_busy(
     }
     let envelope = get_user_availability(emails, range.start, range.end);
     let xml = client.post_soap_raw(envelope).await?;
-    // A busy server is no answer about anyone's day (decision 270): read as
-    // empty slots, every attendee would be free.
+    // A busy server is no answer about anyone's day (decision 270).
     if let Some(busy) = busy_answer(&xml) {
         return Err(busy);
     }
-    parse_get_user_availability(&xml, emails)
+    parse_get_user_availability(&xml, emails, range)
 }
 
 /// The error a raw answer (one taken without the fault check) is when its own
@@ -3289,10 +3290,10 @@ mod tests {
     #[tokio::test]
     async fn created_event_id_names_what_stands_under_the_key() {
         let series = NewEvent {
-            recurrence: Some(cal_core::EventRecurrence {
-                rrule: "FREQ=WEEKLY".into(),
-                exceptions: Vec::new(),
-            }),
+            recurrence: Some(cal_core::EventRecurrence::new(
+                "FREQ=WEEKLY".into(),
+                Vec::new(),
+            )),
             ..new_event("Weekly")
         };
         for (event, body, expected) in [
@@ -3944,10 +3945,10 @@ mod tests {
             all_day: false,
             // The series' own rule, so the write keeps it: a series-wide
             // write that deleted the rule would end on a single (`saved_kind`).
-            recurrence: Some(cal_core::EventRecurrence {
-                rrule: "FREQ=WEEKLY;BYDAY=WE".into(),
-                exceptions: Vec::new(),
-            }),
+            recurrence: Some(cal_core::EventRecurrence::new(
+                "FREQ=WEEKLY;BYDAY=WE".into(),
+                Vec::new(),
+            )),
             tzid: None,
             end_tzid: None,
             color_label: None,
@@ -4661,15 +4662,32 @@ mod tests {
             "ErrorOccurrenceCrossingBoundary",
             "ErrorOccurrenceTimeSpanTooBig",
         ] {
-            is_detached_for(code).await;
+            is_detached_for(code, &exception_moved_to_thursday(), "SendToNone").await;
         }
     }
 
-    async fn is_detached_for(code: &'static str) {
+    /// Guests who are invited to the single hear that the exception is off; those invited by
+    /// file hear it by the file.
+    #[tokio::test]
+    async fn the_guests_of_a_detached_exception_get_its_cancellation() {
+        for (invites_by_file, cancellations) in
+            [(false, "SendToAllAndSaveCopy"), (true, "SendToNone")]
+        {
+            let edit = Event {
+                attendees: vec!["bob@example.com".into()],
+                send_invitations: true,
+                invites_by_file,
+                ..exception_moved_to_thursday()
+            };
+            is_detached_for("ErrorOccurrenceCrossingBoundary", &edit, cancellations).await;
+        }
+    }
+
+    async fn is_detached_for(code: &'static str, edit: &Event, cancellations: &str) {
         let mut server = Server::new_async().await;
         let requests = refuse_exception_update(&mut server, code).await;
 
-        let updated = update_event(&client_for(&server), &exception_moved_to_thursday(), None)
+        let updated = update_event(&client_for(&server), edit, None)
             .await
             .unwrap();
 
@@ -4697,7 +4715,8 @@ mod tests {
             delete.contains(r#"<t:ItemId Id="EXC-ID" ChangeKey="ECK-V1"/>"#),
             "the exception's own item, never the series: {delete}"
         );
-        assert!(delete.contains("SendToNone"), "{delete}");
+        let cancellations = format!(r#"SendMeetingCancellations="{cancellations}""#);
+        assert!(delete.contains(&cancellations), "{delete}");
         assert_eq!(
             updated.id,
             encode_event_id(EventIdKind::Single, "NEW-ID", Some("NCK")),
@@ -6491,9 +6510,10 @@ mod tests {
             .unwrap();
         assert_eq!(fb.len(), 1);
         assert_eq!(fb[0].email, "bob@example.com");
-        assert_eq!(fb[0].slots.len(), 1);
+        let busy = fb[0].slots.as_ref().unwrap();
+        assert_eq!(busy.len(), 1);
         assert_eq!(
-            fb[0].slots[0].start,
+            busy[0].start,
             "2026-06-01T09:00:00Z".parse::<DateTime<Utc>>().unwrap()
         );
     }

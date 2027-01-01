@@ -23,7 +23,7 @@
     }
   },
   "reminders": {
-    "one_before_start": true
+    "only_one": true
   },
   "recurrence": {
     "interval_frequencies": [
@@ -37,6 +37,12 @@
     "takes_changed_occurrences": true
   },
   "tasks": {
+    "reminders": {
+      "before_start": false,
+      "at_start": true,
+      "fixed_time": true,
+      "only_one": true
+    },
     "task_time_of_day": false,
     "subtasks": false,
     "create_lists": true,
