@@ -276,6 +276,7 @@ impl EwsAdapter {
         let fresh = contacts::get_contacts(&self.client, contacts::GAL_LIST_ID)
             .await
             .map_err(to_core_error)?;
+        let fresh = fresh.contacts;
         *self.gal_cache.lock().await = Some((fresh.clone(), chrono::Utc::now()));
         tracing::debug!(
             target: "adapter_ews::gal",
@@ -1174,9 +1175,10 @@ impl ContactsFeature for EwsAdapter {
         if list_id == contacts::GAL_LIST_ID {
             return self.get_gal_contacts_cached().await;
         }
-        contacts::get_contacts(&self.client, list_id)
+        let folder = contacts::get_contacts(&self.client, list_id)
             .await
-            .map_err(to_core_error)
+            .map_err(to_core_error)?;
+        Ok(folder.contacts)
     }
 
     /// Host-driven incremental contact read (CACHE-8). Same CTag-style
@@ -1198,16 +1200,17 @@ impl ContactsFeature for EwsAdapter {
             .await
             .map_err(to_core_error)?;
         if need_full {
-            let contacts = contacts::get_contacts(&self.client, list_id)
+            let folder = contacts::get_contacts(&self.client, list_id)
                 .await
                 .map_err(to_core_error)?;
             Ok(ChangeSet {
-                changes: contacts,
+                changes: folder.contacts,
                 deletions: Vec::new(),
-                new_token: Some(cookie),
+                // Without it the next refresh asks for what was not told again.
+                new_token: folder.unread.is_empty().then_some(cookie),
                 full_resync: true,
                 complete: false,
-                unfetched: Vec::new(),
+                unfetched: folder.unread,
             })
         } else {
             Ok(ChangeSet {

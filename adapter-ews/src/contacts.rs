@@ -78,7 +78,7 @@
 //!   4. **Remove** via `DeleteAttachment` on the existing
 //!      ContactPicture attachment id.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use base64::Engine;
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
@@ -94,7 +94,7 @@ use crate::error::{EwsError, EwsResult};
 use crate::mapping::{
     created_under_property_xml, parse_ews_datetime, parse_first_item_id, split_calendar_id,
 };
-use crate::soap::{delete_calendar_item, delete_field_xml, escape_xml, wrap};
+use crate::soap::{check_for_fault, delete_calendar_item, delete_field_xml, escape_xml, wrap};
 
 /// Sentinel id for the synthetic "Globale Adressliste" entry the
 /// adapter surfaces alongside the user's personal contact folders.
@@ -175,23 +175,43 @@ pub async fn list_contact_lists(client: &EwsClient) -> EwsResult<Vec<ContactList
 /// The synthetic GAL list dispatches into `get_gal_contacts`,
 /// which pages `FindPeople` against the directory rather than
 /// `FindItem` against a folder.
-pub async fn get_contacts(client: &EwsClient, list_id: &str) -> EwsResult<Vec<Contact>> {
+pub async fn get_contacts(client: &EwsClient, list_id: &str) -> EwsResult<InFolder> {
     if list_id == GAL_LIST_ID {
-        return get_gal_contacts(client).await;
+        let contacts = get_gal_contacts(client).await?;
+        return Ok(InFolder {
+            contacts,
+            unread: Vec::new(),
+        });
     }
     let (folder_id, change_key) = split_calendar_id(list_id);
     let body = find_contacts_in_folder(&folder_id, change_key.as_deref());
     let xml = client.post_soap(body).await?;
     let mut parsed = parse_find_contact_item_response(&xml)?;
-    read_members(client, &mut parsed).await?;
-    Ok(parsed
+    let unread = read_members(client, &mut parsed).await?;
+    let (unread, read): (Vec<_>, Vec<_>) = parsed
         .into_iter()
-        .map(|item| to_contact(item, list_id))
-        .collect())
+        .partition(|item| unread.contains(&item.item_id));
+    let contact = |item| to_contact(item, list_id);
+    Ok(InFolder {
+        contacts: read.into_iter().map(contact).collect(),
+        unread: unread.into_iter().map(|item| contact(item).id).collect(),
+    })
 }
 
-/// Fills in who is in the lists among `contacts`: a `FindItem` does not say.
-async fn read_members(client: &EwsClient, contacts: &mut [ParsedContact]) -> EwsResult<()> {
+/// The contacts of a folder.
+pub struct InFolder {
+    pub contacts: Vec<Contact>,
+    /// The lists that are there too, of which Exchange did not say who is in them.
+    pub unread: Vec<String>,
+}
+
+/// Fills in who is in the lists among `contacts`: a `FindItem` does not say. Answers those it
+/// was not told of, because they are gone by now or broken: they say nothing of the others.
+async fn read_members(
+    client: &EwsClient,
+    contacts: &mut [ParsedContact],
+) -> EwsResult<HashSet<String>> {
+    let mut unread = HashSet::new();
     let mut lists: Vec<&mut ParsedContact> = contacts
         .iter_mut()
         .filter(|contact| contact.members.is_some())
@@ -199,8 +219,15 @@ async fn read_members(client: &EwsClient, contacts: &mut [ParsedContact]) -> Ews
     for lists in lists.chunks_mut(100) {
         let ids: Vec<&str> = lists.iter().map(|list| list.item_id.as_str()).collect();
         let answer = client
-            .post_soap(get_contact_items(&ids, &[MEMBERS]))
+            .post_soap_raw(get_contact_items(&ids, &[MEMBERS]))
             .await?;
+        if let Err(err) = check_for_fault(&answer) {
+            let is_of_one = answer.contains("GetItemResponseMessage");
+            if !is_of_one || crate::busy_detail(&err).is_some() {
+                return Err(err);
+            }
+            tracing::warn!(%err, "Exchange does not say who is in a contact list");
+        }
         let mut told: HashMap<String, Option<Vec<GroupMember>>> =
             parse_find_contact_item_response(&answer)?
                 .into_iter()
@@ -208,13 +235,13 @@ async fn read_members(client: &EwsClient, contacts: &mut [ParsedContact]) -> Ews
                 .collect();
         for list in lists {
             // Nobody in it would be something else.
-            let members = told.remove(&list.item_id).ok_or_else(|| {
-                EwsError::Protocol("the members of a list were not in the answer".into())
-            })?;
-            list.members = members;
+            match told.remove(&list.item_id) {
+                Some(members) => list.members = members,
+                None => drop(unread.insert(list.item_id.clone())),
+            }
         }
     }
-    Ok(())
+    Ok(unread)
 }
 
 /// Synthetic ContactList representing the corporate GAL. The id
@@ -3583,35 +3610,76 @@ mod busy_tests {
         ]
     }
 
-    /// A listing of a folder does not say who is in a list, so the lists are asked for.
+    /// A listing of a folder does not say who is in a list, so the lists are asked for. One that
+    /// Exchange does not hand out says nothing of the others.
     #[tokio::test]
     async fn a_list_has_all_its_members() {
         let found = r#"<t:Contact><t:ItemId Id="P1"/><t:DisplayName>Ada</t:DisplayName></t:Contact>
+<t:DistributionList><t:ItemId Id="C2" ChangeKey="CK2"/><t:DisplayName>Broken</t:DisplayName></t:DistributionList>
 <t:DistributionList><t:ItemId Id="C1" ChangeKey="CK1"/><t:DisplayName>Friends</t:DisplayName></t:DistributionList>"#;
-        for (lists, is_read) in [(LIST, true), ("", false)] {
+        let refused = |code: &str| {
+            format!(
+                r#"<m:GetItemResponseMessage ResponseClass="Error"><m:MessageText>No.</m:MessageText>
+<m:ResponseCode>{code}</m:ResponseCode><m:Items/></m:GetItemResponseMessage>"#
+            )
+        };
+        let told = format!(
+            r#"<m:GetItemResponseMessage ResponseClass="Success"><m:ResponseCode>NoError</m:ResponseCode>
+<m:Items>{LIST}</m:Items></m:GetItemResponseMessage>"#
+        );
+        let answers = |messages: &str| {
+            envelope(&format!(
+                "<m:GetItemResponse><m:ResponseMessages>{messages}</m:ResponseMessages></m:GetItemResponse>"
+            ))
+        };
+        let fault = envelope(
+            "<soap:Fault><faultcode>a:ErrorSchemaValidation</faultcode>\
+             <faultstring>No.</faultstring></soap:Fault>",
+        );
+        let (corrupt, busy) = (refused("ErrorItemCorrupt"), refused("ErrorServerBusy"));
+        for (answer, read) in [
+            (
+                answers(&format!("{corrupt}{told}")),
+                Some(vec!["P1", "C1|CK1"]),
+            ),
+            (answers(&format!("{corrupt}{corrupt}")), Some(vec!["P1"])),
+            (answers(""), Some(vec!["P1"])),
+            (answers(&format!("{busy}{told}")), None),
+            (fault, None),
+        ] {
             let mut server = Server::new_async().await;
             let mut held = Vec::new();
             for (asked, answer) in [
                 ("m:FindItem", in_answer("FindItemResponse", found)),
                 (
-                    r#"distributionlist:Members(?s:.*)<m:ItemIds>\s*<t:ItemId Id="C1"/>\s*</m:ItemIds>"#,
-                    in_answer("GetItemResponse", lists),
+                    r#"distributionlist:Members(?s:.*)<m:ItemIds>\s*<t:ItemId Id="C2"/>\s*<t:ItemId Id="C1"/>\s*</m:ItemIds>"#,
+                    answer,
                 ),
             ] {
                 let mock = server.mock("POST", "/").expect(1);
                 let mock = mock.match_body(mockito::Matcher::Regex(asked.into()));
                 held.push(mock.with_body(answer).create_async().await);
             }
-            let contacts = get_contacts(&client_for(&server), "FOLDER").await;
+            let folder = get_contacts(&client_for(&server), "FOLDER").await;
             for asked in held {
                 asked.assert_async().await;
             }
-            // Nobody in a list is not what an answer without it says.
-            assert_eq!(contacts.is_ok(), is_read);
-            let Ok(contacts) = contacts else { continue };
-            assert_eq!(contacts[0].members, None);
-            assert_eq!(contacts[1].members.as_deref(), Some(&listed()[..]));
-            assert_eq!(contacts[1].id, "C1|CK1");
+            let Some(read) = read else {
+                assert!(folder.is_err());
+                continue;
+            };
+            let folder = folder.unwrap();
+            let ids: Vec<&str> = folder.contacts.iter().map(|it| &*it.id).collect();
+            assert_eq!(ids, read);
+            assert_eq!(folder.contacts[0].members, None);
+            if let Some(friends) = folder.contacts.get(1) {
+                assert_eq!(friends.members.as_deref(), Some(&listed()[..]));
+            }
+            // Those that are missing are named, so nobody takes them for deleted.
+            let missing = ["C2|CK2", "C1|CK1"]
+                .into_iter()
+                .filter(|it| !read.contains(it));
+            assert_eq!(folder.unread, missing.collect::<Vec<_>>());
         }
     }
 
