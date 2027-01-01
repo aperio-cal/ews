@@ -1178,7 +1178,13 @@ impl ContactsFeature for EwsAdapter {
         let folder = contacts::get_contacts(&self.client, list_id)
             .await
             .map_err(to_core_error)?;
-        Ok(folder.contacts)
+        if folder.unread.is_empty() {
+            return Ok(folder.contacts);
+        }
+        // Left out without a word they would count as deleted.
+        Err(CoreError::Protocol(
+            "Exchange does not say who is in a contact list".into(),
+        ))
     }
 
     /// Host-driven incremental contact read (CACHE-8). Same CTag-style

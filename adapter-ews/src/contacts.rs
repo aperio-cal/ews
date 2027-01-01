@@ -194,14 +194,14 @@ pub async fn get_contacts(client: &EwsClient, list_id: &str) -> EwsResult<InFold
     let contact = |item| to_contact(item, list_id);
     Ok(InFolder {
         contacts: read.into_iter().map(contact).collect(),
-        unread: unread.into_iter().map(|item| contact(item).id).collect(),
+        unread: unread.into_iter().map(|item| item.item_id).collect(),
     })
 }
 
 /// The contacts of a folder.
 pub struct InFolder {
     pub contacts: Vec<Contact>,
-    /// The lists that are there too, of which Exchange did not say who is in them.
+    /// The item ids of the lists that are there too, of which Exchange did not say who is in them.
     pub unread: Vec<String>,
 }
 
@@ -3679,6 +3679,7 @@ mod busy_tests {
             let missing = ["C2|CK2", "C1|CK1"]
                 .into_iter()
                 .filter(|it| !read.contains(it));
+            let missing = missing.map(|it| it.split('|').next().unwrap());
             assert_eq!(folder.unread, missing.collect::<Vec<_>>());
         }
     }
