@@ -70,7 +70,7 @@ use quick_xml::reader::Reader;
 use cal_core::{
     apply_task_extras, decode_payload, encode_payload, extras_for_task, recurrence_needs_extras,
     rrule_to_task_recurrence, task_recurrence_to_rrule, MovedFrom, NewTask, Task, TaskList,
-    TaskPriority, TaskStatus,
+    TaskPriority, TaskStatus, UnreadRepeat,
 };
 
 use crate::api::{created_item, EwsClient};
@@ -612,6 +612,9 @@ pub struct ParsedTask {
     pub last_modified: Option<DateTime<Utc>>,
     /// Parsed `<t:Recurrence>` subtree, `None` for a one-shot task.
     pub recurrence: Option<EwsRecurrence>,
+    /// It has one Aperio knows no pattern for, as Outlook's "three days after
+    /// it was completed".
+    pub unread_recurrence: bool,
     /// Raw `aperio:<v>:<b64>` payload from the `AperioExtras` extended
     /// property (DESIGN §9.12), `None` when the property isn't present.
     pub extras_payload: Option<String>,
@@ -721,8 +724,9 @@ pub fn parse_find_task_item_response(xml: &str) -> EwsResult<Vec<ParsedTask>> {
                 // the whole parse). Inner ends route in via observe_end.
                 if local.as_slice() == b"recurrence" {
                     if let Some(walker) = recurrence_walker.take() {
-                        if let Ok(rec) = walker.finish() {
-                            current.recurrence = Some(rec);
+                        match walker.finish() {
+                            Ok(rec) => current.recurrence = Some(rec),
+                            Err(_) => current.unread_recurrence = true,
                         }
                     }
                     text_target = None;
@@ -905,6 +909,9 @@ pub fn to_task(item: ParsedTask, list_id: &str) -> EwsResult<Task> {
         );
     }
 
+    let repeats = item.unread_recurrence || item.recurrence.is_some();
+    let unread_repeat = (repeats && recurrence.is_none()).then_some(UnreadRepeat::Unsaid);
+
     Ok(Task {
         left_out: Vec::new(),
         pending: None,
@@ -936,6 +943,7 @@ pub fn to_task(item: ParsedTask, list_id: &str) -> EwsResult<Task> {
         updated_at: item.last_modified.unwrap_or_else(Utc::now),
         completed_at: item.complete_date,
         etag: item.change_key,
+        unread_repeat,
         resurface_date,
         moved_from,
         series_id,
@@ -1167,6 +1175,8 @@ pub fn task_to_update_field_xml(task: &Task) -> (String, String) {
                 ));
             }
         }
+        // One Aperio cannot read stays as it is.
+        None if task.unread_repeat.is_some() => {}
         None => del.push_str(&delete_field_xml("task:Recurrence")),
     }
 
@@ -1375,6 +1385,7 @@ fn build_task_from_new(
         updated_at: now,
         completed_at: None,
         etag: change_key,
+        unread_repeat: None,
         resurface_date: new.resurface_date,
         moved_from: new.moved_from,
         series_id: new.series_id.clone(),
@@ -1596,6 +1607,37 @@ mod tests {
         assert_eq!(task.recurrence, Some(rec));
     }
 
+    /// Outlook's "three days after it was completed" is no pattern Aperio knows: the task
+    /// says that it repeats, and a save leaves the repeat where it is.
+    #[test]
+    fn a_repeat_aperio_cannot_read_stays() {
+        let row = |recurrence: &str| {
+            format!(
+                "<m:FindItemResponse><m:Items><t:Task><t:ItemId Id=\"AAA\" ChangeKey=\"CK\"/>\
+                 <t:Subject>Filter</t:Subject>{recurrence}</t:Task></m:Items>\
+                 </m:FindItemResponse>"
+            )
+        };
+        let read = |recurrence: &str| {
+            let parsed = parse_find_task_item_response(&row(recurrence)).expect("parses");
+            to_task(parsed.into_iter().next().expect("a row"), "list").expect("maps")
+        };
+        let after = "<t:Recurrence><t:DailyRegeneration><t:Interval>3</t:Interval>\
+                     </t:DailyRegeneration><t:NoEndRecurrence><t:StartDate>2026-05-15</t:StartDate>\
+                     </t:NoEndRecurrence></t:Recurrence>";
+        let task = read(after);
+        assert_eq!(task.recurrence, None);
+        assert_eq!(task.unread_repeat, Some(UnreadRepeat::Unsaid));
+        let (set, del) = task_to_update_field_xml(&task);
+        assert!(!set.contains("task:Recurrence"), "{set}");
+        assert!(!del.contains("task:Recurrence"), "{del}");
+
+        let once = read("");
+        assert_eq!(once.unread_repeat, None);
+        let (_, del) = task_to_update_field_xml(&once);
+        assert!(del.contains("task:Recurrence"), "{del}");
+    }
+
     /// A yearly task names its day, never its month: the one it starts in.
     /// The rule alone says "the 15th of every month", which is no pattern.
     #[test]
@@ -1807,6 +1849,7 @@ mod tests {
             created: None,
             last_modified: None,
             recurrence: None,
+            unread_recurrence: false,
             extras_payload: None,
         }
     }
@@ -1924,6 +1967,7 @@ mod tests {
             updated_at: Utc::now(),
             completed_at: None,
             etag: Some("TCK".into()),
+            unread_repeat: None,
             resurface_date: None,
             moved_from: Default::default(),
             series_id: None,
@@ -2176,6 +2220,7 @@ mod tests {
             updated_at: Utc::now(),
             completed_at: None,
             etag: Some("TCK-V1".into()),
+            unread_repeat: None,
             resurface_date: None,
             moved_from: Default::default(),
             series_id: None,

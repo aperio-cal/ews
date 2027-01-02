@@ -1418,8 +1418,8 @@ impl<'a, M: Mailbox + Sync> Run<'a, M> {
             device,
         )
         .map_err(refused)?;
-        // An update never takes a description away; the series' own is not
-        // this occurrence's.
+        // An update does not know whether a missing description was loaded; this
+        // row is whole, and the series' own is not this occurrence's.
         let blank = |text: &Option<String>| text.as_deref().is_none_or(|t| t.trim().is_empty());
         if blank(&row.description) && !blank(&holds.description) {
             crate::mapping::push_set_body(&mut plan.set, "");
