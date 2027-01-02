@@ -911,17 +911,10 @@ impl CalendarFeature for EwsAdapter {
         // a zone taken away, or an edge without one beside an edge with one,
         // writes Exchange's own `UTC` zone (decision 99a, T4), which a server
         // may not list; and a moved one writes its zones again (3d). An
-        // occurrence writes no zone in place (P3), but a changed one Exchange
-        // will not move is created as a single of its own, in the zones its
-        // row carries (E6, `api::detach_exception`): one saved with a zone
-        // asks too (4e), so an id the server does not know falls away from
-        // that single (F3, 41a) rather than refuse it.
+        // occurrence writes no zone (P3).
         let decoded = crate::mapping::decode_event_id(&event.id);
         let occurrence = crate::mapping::addresses_single_occurrence(&decoded);
-        let detached_with_a_zone = decoded.recurrence_id.is_some()
-            && (Self::writes_a_zone(event.tzid.as_deref(), event.all_day)
-                || Self::writes_a_zone(event.end_tzid.as_deref(), event.all_day));
-        let zones = if !event.all_day && (!occurrence || detached_with_a_zone) {
+        let zones = if !event.all_day && !occurrence {
             self.server_zones().await
         } else {
             None
@@ -1459,6 +1452,8 @@ const REFUSED_WRITE_CODES: &[&str] = &[
     // against its pattern before it saves anything (the zone-first live test,
     // an all-day daily series given a time).
     "ErrorOccurrenceTimeSpanTooBig",
+    // An occurrence would go onto or past a neighbour: checked before the save too.
+    "ErrorOccurrenceCrossingBoundary",
     // A property the save would leave invalid, named in `MessageXml`: an end
     // before the start once the update is applied (live round F7, run 080806:
     // a zone written alone relabels its edge's wall clock, and every refusal
@@ -3640,37 +3635,17 @@ mod server_zone_tests {
         let adapter = EwsAdapter::new(server.url(), alice());
         // Whether the occurrence's write itself goes through does not matter
         // here, only that it does not ask.
-        let _ = adapter
-            .update_event(retitled_single("O:OID|CK", Some("Europe/Berlin")))
-            .await;
-        assert_eq!(zone_requests(&requests), 0, "an occurrence never asks");
+        let slot = "2026-05-20T08:00:00Z".parse().unwrap();
+        let of_series = crate::mapping::encode_override_event_id("M:MID|MCK", slot);
+        for id in ["O:OID|CK", &of_series] {
+            let occurrence = retitled_single(id, Some("Europe/Berlin"));
+            let _ = adapter.update_event(occurrence).await;
+            assert_eq!(zone_requests(&requests), 0, "an occurrence never asks");
+        }
         adapter
             .update_event(retitled_single("S:IID|CK", Some("Europe/Berlin")))
             .await
             .expect("update");
-        assert_eq!(zone_requests(&requests), 1);
-    }
-
-    /// 4e: a changed occurrence saved with a zone asks too: Exchange may
-    /// refuse to move it in place, and then it is created as a single of its
-    /// own in those zones (E6), where an id the server does not know falls
-    /// away (F3, 41a). One without a zone never asks.
-    #[tokio::test]
-    async fn a_changed_occurrence_saved_with_a_zone_asks_for_the_servers_zones() {
-        let mut server = Server::new_async().await;
-        let (_mock, requests) = timed_single_server(&mut server).await;
-        let adapter = EwsAdapter::new(server.url(), alice());
-        let id = crate::mapping::encode_override_event_id(
-            "M:MID|MCK",
-            "2026-05-20T08:00:00Z".parse().unwrap(),
-        );
-        // Whether the writes themselves go through does not matter here, only
-        // whether they ask.
-        let _ = adapter.update_event(retitled_single(&id, None)).await;
-        assert_eq!(zone_requests(&requests), 0, "no zone, no question");
-        let _ = adapter
-            .update_event(retitled_single(&id, Some("Europe/Berlin")))
-            .await;
         assert_eq!(zone_requests(&requests), 1);
     }
 
@@ -3920,7 +3895,7 @@ mod server_zone_tests {
             send_invitations: false,
             truncate_tail_overrides: false,
             accepts_exception_loss: false,
-            occurrence_shift_minutes: None,
+            moved_occurrences: Vec::new(),
             deletions_not_restored: Vec::new(),
             deletions_left: Vec::new(),
             last_look_error: None,
@@ -4024,7 +3999,7 @@ mod server_zone_tests {
             send_invitations: false,
             truncate_tail_overrides: false,
             accepts_exception_loss: false,
-            occurrence_shift_minutes: None,
+            moved_occurrences: Vec::new(),
             deletions_not_restored: Vec::new(),
             deletions_left: Vec::new(),
             last_look_error: None,

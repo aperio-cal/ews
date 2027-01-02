@@ -15,9 +15,7 @@
 //! whose `Content-Type` isn't `text/xml; charset=utf-8`, so we set it
 //! explicitly even though reqwest would default to no header.
 
-use cal_core::{
-    AttendeeStatus, Calendar, DateRange, Event, FreeBusy, NewEvent, OriginalDeletion, OriginalLeft,
-};
+use cal_core::{AttendeeStatus, Calendar, DateRange, Event, FreeBusy, NewEvent};
 use chrono::{DateTime, Utc};
 use reqwest::header::{HeaderValue, CONTENT_TYPE};
 
@@ -842,18 +840,20 @@ pub fn own_address(client: &EwsClient) -> Option<String> {
 ///
 /// A plain occurrence id resolves to its series master (`GetItem` with
 /// `RecurringMasterItemId`), and the edit applies to the whole series. An
-/// override id (`{master}::rid::{original_start}`) resolves to the exception's
-/// own item through `resolve_override_target`; that update never deletes
+/// override id (`{master}::rid::{original_start}`) resolves to the occurrence's
+/// own item through `resolve_override_target`, whether or not it was ever
+/// changed: the first change makes an exception of it. That update never deletes
 /// `calendar:Recurrence`, which Exchange refuses on an exception
 /// (`ErrorInvalidPropertyDelete`), and the event comes back with its override
 /// id unchanged and the exception's new ChangeKey as `etag`. Skipping an
 /// occurrence goes through `add_event_exdate`.
 ///
-/// Exchange will not move an exception onto or past a neighbouring occurrence
+/// Exchange will not move an occurrence onto or past a neighbouring one
 /// of its series (`ErrorOccurrenceCrossingBoundary`; Outlook has the same
 /// rule), nor let its time overlap one (`ErrorOccurrenceTimeSpanTooBig`).
-/// Such an exception is detached instead, see [`detach_exception`], the way
-/// Aperio moves every unchanged occurrence on its own.
+/// Nothing is written then, and the refusal says so
+/// ([`cal_core::WriteRefusal::OccurrenceCrossesNeighbour`]): whether it leaves
+/// its series for that is the user's to say.
 /// The kind of id an updated item comes back under: what the update left it,
 /// as the next read mints it from its `CalendarItemType`. A single stays a
 /// single and a series-wide write (a master, or a master resolved from an
@@ -1043,7 +1043,7 @@ pub async fn update_event(
                 .or_else(|| event.etag.clone()),
             updated_at: Utc::now(),
             accepts_exception_loss: false,
-            occurrence_shift_minutes: None,
+            moved_occurrences: Vec::new(),
             ..event.clone()
         });
     }
@@ -1116,17 +1116,16 @@ pub async fn update_event(
             if target.kind == EventIdKind::Exception
                 && crate::series_create::crosses_a_neighbour(&code) =>
         {
-            // The detached single is CREATED, and a create writes everything
-            // it has. What the user did not touch is the occurrence's own, not
-            // whatever this device's row said (decision 106): an exception is
-            // never written without its own copy, so `before` is here. Its
-            // zones are the edit's, the series' its row was read with (E6,
-            // 4e): that copy carries none.
-            let detached = match before.as_ref() {
-                Some(own) => cal_core::event_diff::take_kept_content(event, own),
-                None => event.clone(),
-            };
-            return detach_exception(client, &detached, &target, server_zones).await;
+            tracing::info!(
+                target: "adapter_ews::write",
+                event_id = %event.id,
+                %code,
+                "the occurrence would get in the way of its neighbour; nothing is written",
+            );
+            return Err(EwsError::refused(
+                cal_core::WriteRefusal::OccurrenceCrossesNeighbour,
+                code,
+            ));
         }
         Err(EwsError::Soap { code, message, .. }) if is_changed_code(&code) => {
             return Err(EwsError::Conflict(message));
@@ -1177,7 +1176,7 @@ pub async fn update_event(
         // The consent was for this write; the event that comes back is reused
         // for later ones (the carry offer), which must ask again.
         accepts_exception_loss: false,
-        occurrence_shift_minutes: None,
+        moved_occurrences: Vec::new(),
         deletions_not_restored: back.told,
         deletions_left: back.left,
         last_look_error: None,
@@ -1551,62 +1550,12 @@ pub(crate) fn single_of(event: &Event) -> NewEvent {
         key: None,
         resumes: None,
         keeps_invitation: false,
-        // Who invites stays the user's choice for the detached single.
+        // Who invites stays the user's choice for the single.
         invites_by_file: event.invites_by_file,
         changed_occurrences: Vec::new(),
     };
     cal_core::attendee::guard_create(&mut single);
     with_uid_for_files(single)
-}
-
-/// Take an exception out of its series where Exchange will not have it at its
-/// new time: create `event` as a single appointment of its own, then delete the
-/// exception.
-///
-/// This is how Aperio moves any unchanged occurrence "only this one": out of
-/// its series and on its own. It is reached only after Exchange refused the
-/// write in place because of a neighbour
-/// ([`crate::series_create::crosses_a_neighbour`]), and that refusal wrote
-/// nothing, so the exception is still as it was.
-///
-/// Created first, so a failure halfway leaves a duplicate rather than a gap.
-/// Guests the single invites get a cancellation with the delete: they would
-/// have both otherwise. Anyone else hears nothing, as the appointment still
-/// exists and only moved. The move stands also where that fails; the event that comes back is
-/// the new single, and says that the exception is still there
-/// (`Event::original_left_in`). The host deletes it by itself then. An error
-/// instead would have it send the change again, and detach another single.
-///
-/// The single is created in the zones `event` carries, each edge its own: a
-/// changed occurrence's row reads its series' (DESIGN-event-time-zone.md, E6;
-/// step 4e). One the server cannot store falls away from it (F3, 41a), as
-/// from any single; a series' zone is never looked up in its place.
-async fn detach_exception(
-    client: &EwsClient,
-    event: &Event,
-    exception: &WriteTarget,
-    server_zones: Option<&ServerTimeZones>,
-) -> EwsResult<Event> {
-    let single = single_of(event);
-    let mut created = create_event(client, &event.calendar_id, single, server_zones).await?;
-    let tells = event.send_invitations && !event.invites_by_file;
-    let envelope = delete_calendar_item(&exception.item_id, exception.change_key.as_deref(), tells);
-    if let Err(err) = client.post_soap(envelope).await {
-        tracing::warn!(
-            occurrence = %event.id,
-            single = %created.id,
-            %err,
-            "the exception was detached as a single but stays in its series for now",
-        );
-        created.original_left_in = Some(OriginalLeft {
-            container: event.calendar_id.clone(),
-            deletion: match crate::busy_detail(&err) {
-                Some(_) => OriginalDeletion::Busy,
-                None => OriginalDeletion::Failed,
-            },
-        });
-    }
-    Ok(created)
 }
 
 /// The series head `master_id` names as Exchange holds it now, read by its
@@ -1897,22 +1846,43 @@ async fn locate_occurrence(
     target: DateTime<Utc>,
     what: &str,
 ) -> EwsResult<Located> {
+    let series = (master_id, change_key);
+    let master = series_head(client, series)
+        .await?
+        .ok_or_else(|| EwsError::Protocol(format!("recurring master not found for {what}")))?;
+    locate_in(client, series, &master, target).await
+}
+
+/// The head of a series, by its item id and ChangeKey: its rule, its start, and its changed
+/// and deleted occurrences. `None` where the answer names no item.
+///
+/// The ChangeKey rides along: GetItem accepts it, and a stale one is answered with the
+/// current item rather than a failure.
+async fn series_head(
+    client: &EwsClient,
+    (id, change_key): (&str, Option<&str>),
+) -> EwsResult<Option<crate::mapping::ParsedItem>> {
+    let head = (id.to_string(), change_key.map(str::to_string));
+    let xml = client
+        .post_soap(crate::soap::get_calendar_items_with_recurrence(&[head]))
+        .await?;
+    let items = crate::mapping::parse_get_calendar_items_response(&xml)?;
+    Ok(items.into_iter().next())
+}
+
+/// [`locate_occurrence`] in the series `master` as it was just read.
+async fn locate_in(
+    client: &EwsClient,
+    (master_id, change_key): (&str, Option<&str>),
+    master: &crate::mapping::ParsedItem,
+    target: DateTime<Utc>,
+) -> EwsResult<Located> {
     // Frontend and server expand the same rule, so the occurrence's Start lands
     // on `target`; allow a few hours for DST / zone skew while staying well under
     // any real inter-occurrence gap (daily = 24h).
     const TOLERANCE_SECS: i64 = 6 * 3600;
 
-    // 1. Fetch the master's recurrence rule + anchor start.
-    let master_xml = client
-        .post_soap(crate::soap::get_calendar_items_with_recurrence(&[(
-            master_id.to_string(),
-            change_key.map(str::to_string),
-        )]))
-        .await?;
-    let master = crate::mapping::parse_get_calendar_items_response(&master_xml)?
-        .into_iter()
-        .next()
-        .ok_or_else(|| EwsError::Protocol(format!("recurring master not found for {what}")))?;
+    // 1. The master's recurrence rule + anchor start.
     let (Some(rec), Some(start)) = (master.recurrence.as_ref(), master.start) else {
         return Err(EwsError::Protocol(
             "recurring master carries no recurrence rule; cannot target an occurrence".into(),
@@ -1938,7 +1908,7 @@ async fn locate_occurrence(
     //    compared as before, and a device far from the mailbox's zone aborts
     //    rather than trust a day the sample 13:45 in may get wrong.
     let day_zone = if master.is_all_day {
-        crate::mapping::all_day_zone(&master)
+        crate::mapping::all_day_zone(master)
     } else {
         None
     };
@@ -2100,42 +2070,64 @@ async fn resolve_write_target(
     })
 }
 
-/// The exception item behind a `…::rid::…` override id ([`exception_target`]). Where there
-/// is none, the write is refused, not widened. The occurrence is gone from the series —
-/// someone deleted it, or the series was rewritten — and the only other thing this function
-/// could return is the series head, which would turn "edit this one" into "edit all of
-/// them". Nothing was sent, and it would end the same way again: a refusal, never an answer
-/// that may have landed.
+/// The occurrence's own item behind a `…::rid::…` override id: the exception of its slot
+/// ([`exception_in`]), or else the occurrence Exchange makes one of by the write that
+/// follows, found in the series as for a delete ([`locate_in`]; decision 79b).
+///
+/// Where there is neither, the write is refused, not widened. The occurrence is gone from
+/// the series — someone deleted it, or the series was rewritten — and the only other thing
+/// this function could return is the series head, which would turn "edit this one" into
+/// "edit all of them". Nothing was sent: a refusal, never an answer that may have landed.
 async fn resolve_override_target(
     client: &EwsClient,
     decoded: &DecodedEventId,
     original_start: chrono::DateTime<chrono::Utc>,
 ) -> EwsResult<WriteTarget> {
-    let target = exception_target(client, decoded, original_start).await?;
-    target.ok_or_else(|| {
+    let refused = |why: &'static str| {
         tracing::warn!(
             target: "adapter_ews::write",
             series = %decoded.item_id,
             slot = %original_start.to_rfc3339(),
-            "the occurrence is no longer an exception in the series; nothing is written",
+            why,
+            "the occurrence was not found in its series; nothing is written",
         );
-        EwsError::refused(
-            cal_core::WriteRefusal::OccurrenceNotWritable,
-            "no-exception",
-        )
-    })
+        EwsError::refused(cal_core::WriteRefusal::OccurrenceNotWritable, why)
+    };
+    let series = (decoded.item_id.as_str(), decoded.change_key.as_deref());
+    let head = series_head(client, series).await?;
+    let master = head.ok_or_else(|| refused("no-series"))?;
+    if let Some(target) = exception_in(&master, original_start) {
+        return Ok(target);
+    }
+    if master.recurrence.is_none() {
+        return Err(refused("not-recurring"));
+    }
+    let located = match locate_in(client, series, &master, original_start).await {
+        // What was only read wrote nothing.
+        Err(EwsError::Protocol(why)) => {
+            tracing::warn!(target: "adapter_ews::write", %why, "the occurrence could not be looked up");
+            return Err(refused("no-index"));
+        }
+        other => other?,
+    };
+    match located.found {
+        Some((_, item)) => Ok(WriteTarget {
+            kind: EventIdKind::Exception,
+            item_id: item.item_id,
+            change_key: item.change_key,
+            series_zones: Some(crate::mapping::SeriesZones::of(&master)),
+        }),
+        None if located.is_deleted => Err(EwsError::Gone(format!(
+            "the occurrence at {original_start} is deleted"
+        ))),
+        None => Err(refused("no-occurrence")),
+    }
 }
 
 /// The exception item behind a `…::rid::…` override id; `None` where its series has none
 /// in that slot.
 ///
-/// One `GetItem` against the series head, whose `ModifiedOccurrences` carry
-/// each exception's own ItemId and ChangeKey — already parsed, see
-/// [`crate::mapping::ModifiedOccurrence`]. Matched on `original_start`, the
-/// RRULE slot the override displaces, which is the one value that stays put
-/// when somebody moves the occurrence to another day.
-///
-/// Read live rather than baked into the id on purpose: a ChangeKey is an
+/// One `GetItem` against the series head ([`exception_in`]). Read live rather than baked into the id on purpose: a ChangeKey is an
 /// optimistic-concurrency token that goes stale the moment anything else
 /// touches the item, and an id that carried one would start failing writes
 /// after any unrelated edit from Outlook.
@@ -2144,28 +2136,28 @@ async fn exception_target(
     decoded: &DecodedEventId,
     original_start: chrono::DateTime<chrono::Utc>,
 ) -> EwsResult<Option<WriteTarget>> {
-    // The series head's own ChangeKey rides along: GetItem accepts it and a
-    // stale one is answered with the current item rather than a failure, so it
-    // costs nothing and saves a round trip when it is fresh.
-    let envelope = crate::soap::get_calendar_items_with_recurrence(&[(
-        decoded.item_id.clone(),
-        decoded.change_key.clone(),
-    )]);
-    let response = client.post_soap(envelope).await?;
-    let items = crate::mapping::parse_get_calendar_items_response(&response)?;
-    // The slot as the id names it (`override_slot`): the local midnight of the
-    // day on an all-day series, and the raw instant on an id minted before
-    // decision 215.
-    let occurrence = items
-        .iter()
-        .flat_map(|item| item.modified_occurrences.iter().map(move |ov| (item, ov)))
-        .find(|(item, ov)| crate::mapping::names_override(item, ov, original_start));
-    Ok(occurrence.map(|(master, ov)| WriteTarget {
+    let series = (decoded.item_id.as_str(), decoded.change_key.as_deref());
+    let master = series_head(client, series).await?;
+    Ok(master.and_then(|master| exception_in(&master, original_start)))
+}
+
+/// The exception of `master` in the slot `original_start`. Its `ModifiedOccurrences` carry
+/// each exception's own ItemId and ChangeKey, see [`crate::mapping::ModifiedOccurrence`].
+/// Matched on the RRULE slot the override displaces, which is the one value that stays put
+/// when somebody moves the occurrence to another day, as the id names it
+/// ([`crate::mapping::names_override`]).
+fn exception_in(
+    master: &crate::mapping::ParsedItem,
+    original_start: DateTime<Utc>,
+) -> Option<WriteTarget> {
+    let mut exceptions = master.modified_occurrences.iter();
+    let ov = exceptions.find(|ov| crate::mapping::names_override(master, ov, original_start))?;
+    Some(WriteTarget {
         kind: EventIdKind::Exception,
         item_id: ov.item_id.clone(),
         change_key: ov.change_key.clone(),
         series_zones: Some(crate::mapping::SeriesZones::of(master)),
-    }))
+    })
 }
 
 /// The provider's current copy of the item this update will write.
@@ -2202,7 +2194,11 @@ async fn read_before(
     };
     let xml = client.post_soap(body).await?;
     let items = crate::mapping::parse_get_calendar_items_response(&xml)?;
-    let Some(mut item) = items.into_iter().find(|it| it.item_id == target.item_id) else {
+    // An occurrence is asked for alone, and the id it answers with is Exchange's to choose.
+    let is_it = |item: &crate::mapping::ParsedItem| {
+        target.kind == EventIdKind::Exception || item.item_id == target.item_id
+    };
+    let Some(mut item) = items.into_iter().find(is_it) else {
         return Ok(None);
     };
     // An exception's row is read in its series' zone (`override_event`), and
@@ -2432,7 +2428,7 @@ pub(crate) fn build_event_from_new(
         send_invitations: false,
         truncate_tail_overrides: false,
         accepts_exception_loss: false,
-        occurrence_shift_minutes: None,
+        moved_occurrences: Vec::new(),
         deletions_not_restored: Vec::new(),
         deletions_left: Vec::new(),
         last_look_error: None,
@@ -3450,7 +3446,7 @@ mod tests {
             send_invitations: false,
             truncate_tail_overrides: false,
             accepts_exception_loss: false,
-            occurrence_shift_minutes: None,
+            moved_occurrences: Vec::new(),
             deletions_not_restored: Vec::new(),
             deletions_left: Vec::new(),
             last_look_error: None,
@@ -3959,7 +3955,7 @@ mod tests {
             send_invitations: false,
             truncate_tail_overrides: false,
             accepts_exception_loss: false,
-            occurrence_shift_minutes: None,
+            moved_occurrences: Vec::new(),
             deletions_not_restored: Vec::new(),
             deletions_left: Vec::new(),
             last_look_error: None,
@@ -4102,7 +4098,7 @@ mod tests {
             send_invitations: false,
             truncate_tail_overrides: false,
             accepts_exception_loss: false,
-            occurrence_shift_minutes: None,
+            moved_occurrences: Vec::new(),
             deletions_not_restored: Vec::new(),
             deletions_left: Vec::new(),
             last_look_error: None,
@@ -4301,7 +4297,7 @@ mod tests {
             send_invitations: false,
             truncate_tail_overrides: false,
             accepts_exception_loss: false,
-            occurrence_shift_minutes: None,
+            moved_occurrences: Vec::new(),
             deletions_not_restored: Vec::new(),
             deletions_left: Vec::new(),
             last_look_error: None,
@@ -4454,7 +4450,7 @@ mod tests {
             send_invitations: false,
             truncate_tail_overrides: false,
             accepts_exception_loss: false,
-            occurrence_shift_minutes: None,
+            moved_occurrences: Vec::new(),
             deletions_not_restored: Vec::new(),
             deletions_left: Vec::new(),
             last_look_error: None,
@@ -4489,16 +4485,6 @@ mod tests {
     async fn refuse_exception_update(
         server: &mut Server,
         update_code: &'static str,
-    ) -> std::sync::Arc<std::sync::Mutex<Vec<String>>> {
-        refuse_exception_update_and_delete(server, update_code, "NoError").await
-    }
-
-    /// [`refuse_exception_update`], with the `DeleteItem` of the exception
-    /// answered `delete_code`.
-    async fn refuse_exception_update_and_delete(
-        server: &mut Server,
-        update_code: &'static str,
-        delete_code: &'static str,
     ) -> std::sync::Arc<std::sync::Mutex<Vec<String>>> {
         use std::sync::{Arc, Mutex};
         let envelope = |inner: String| {
@@ -4536,27 +4522,6 @@ mod tests {
     </m:UpdateItemResponseMessage>
   </m:ResponseMessages></m:UpdateItemResponse>"#
         ));
-        let created = envelope(
-            r#"<m:CreateItemResponse><m:ResponseMessages>
-    <m:CreateItemResponseMessage ResponseClass="Success">
-      <m:ResponseCode>NoError</m:ResponseCode>
-      <m:Items><t:CalendarItem><t:ItemId Id="NEW-ID" ChangeKey="NCK"/></t:CalendarItem></m:Items>
-    </m:CreateItemResponseMessage>
-  </m:ResponseMessages></m:CreateItemResponse>"#
-                .to_string(),
-        );
-        let class = if delete_code == "NoError" {
-            "Success"
-        } else {
-            "Error"
-        };
-        let deleted = envelope(format!(
-            r#"<m:DeleteItemResponse><m:ResponseMessages>
-    <m:DeleteItemResponseMessage ResponseClass="{class}">
-      <m:ResponseCode>{delete_code}</m:ResponseCode>
-    </m:DeleteItemResponseMessage>
-  </m:ResponseMessages></m:DeleteItemResponse>"#
-        ));
         // What the exception owns, for `read_before`: its own subject at its
         // own time, so the refused update carries the fields the edit changed.
         let occurrence = envelope(
@@ -4583,10 +4548,6 @@ mod tests {
                 let body = request.utf8_lossy_body().unwrap().into_owned();
                 let answer = if body.contains("UpdateItem") {
                     &refused
-                } else if body.contains("CreateItem") {
-                    &created
-                } else if body.contains("DeleteItem") {
-                    &deleted
                 } else if body.contains(r#"Id="EXC-ID""#) {
                     &occurrence
                 } else {
@@ -4636,7 +4597,7 @@ mod tests {
             send_invitations: false,
             truncate_tail_overrides: false,
             accepts_exception_loss: false,
-            occurrence_shift_minutes: None,
+            moved_occurrences: Vec::new(),
             deletions_not_restored: Vec::new(),
             deletions_left: Vec::new(),
             last_look_error: None,
@@ -4652,187 +4613,34 @@ mod tests {
         }
     }
 
-    /// Exchange will not move an exception past a neighbouring occurrence
-    /// (decision 64a), nor into the time of one. The exception is detached instead, as an unchanged
-    /// occurrence always is: a single at the new time, the exception gone
-    /// from its series without a cancellation.
+    /// Exchange will not move an occurrence past a neighbouring one of its series
+    /// (decision 64a), nor into the time of one. Nothing is written, and the refusal
+    /// says why: whether it leaves its series for that is the user's to say (79b).
     #[tokio::test]
-    async fn an_exception_exchange_will_not_move_is_detached() {
+    async fn an_occurrence_that_meets_its_neighbour_is_refused_as_that() {
         for code in [
             "ErrorOccurrenceCrossingBoundary",
             "ErrorOccurrenceTimeSpanTooBig",
         ] {
-            is_detached_for(code, &exception_moved_to_thursday(), "SendToNone").await;
-        }
-    }
-
-    /// Guests who are invited to the single hear that the exception is off; those invited by
-    /// file hear it by the file.
-    #[tokio::test]
-    async fn the_guests_of_a_detached_exception_get_its_cancellation() {
-        for (invites_by_file, cancellations) in
-            [(false, "SendToAllAndSaveCopy"), (true, "SendToNone")]
-        {
+            let mut server = Server::new_async().await;
+            let requests = refuse_exception_update(&mut server, code).await;
             let edit = Event {
                 attendees: vec!["bob@example.com".into()],
                 send_invitations: true,
-                invites_by_file,
                 ..exception_moved_to_thursday()
             };
-            is_detached_for("ErrorOccurrenceCrossingBoundary", &edit, cancellations).await;
-        }
-    }
-
-    async fn is_detached_for(code: &'static str, edit: &Event, cancellations: &str) {
-        let mut server = Server::new_async().await;
-        let requests = refuse_exception_update(&mut server, code).await;
-
-        let updated = update_event(&client_for(&server), edit, None)
-            .await
-            .unwrap();
-
-        let requests = requests.lock().unwrap();
-        assert_eq!(
-            requests.len(),
-            5,
-            "the series, the occurrence's own copy, UpdateItem, CreateItem, DeleteItem",
-        );
-        let update = &requests[2];
-        assert!(
-            update.contains("Retitled") && update.contains("2026-10-22T09:00:00Z"),
-            "the refused update carried the title and the time the edit changed: {update}",
-        );
-        let create = &requests[3];
-        assert!(create.contains("CreateItem"), "{create}");
-        assert!(create.contains("Retitled"), "{create}");
-        assert!(create.contains("2026-10-22T09:00:00Z"), "{create}");
-        assert!(!create.contains("<t:Recurrence>"), "{create}");
-        // The detached single is CREATED, not updated: it is written in full,
-        // with the location the edit carries and none it does not.
-        let delete = &requests[4];
-        assert!(delete.contains("DeleteItem"), "{delete}");
-        assert!(
-            delete.contains(r#"<t:ItemId Id="EXC-ID" ChangeKey="ECK-V1"/>"#),
-            "the exception's own item, never the series: {delete}"
-        );
-        let cancellations = format!(r#"SendMeetingCancellations="{cancellations}""#);
-        assert!(delete.contains(&cancellations), "{delete}");
-        assert_eq!(
-            updated.id,
-            encode_event_id(EventIdKind::Single, "NEW-ID", Some("NCK")),
-            "the event that comes back is the new single"
-        );
-    }
-
-    /// E6, 4e: the detached single is created in the zones the exception's
-    /// row carries, its series', each edge its own; the refused update wrote
-    /// none (P3). One Exchange cannot store falls away from the single (F3),
-    /// as does one the server does not list (41a); without any the create
-    /// names none.
-    #[tokio::test]
-    async fn a_detached_exception_keeps_its_zones() {
-        let in_zones = |start: &str, end: &str| Event {
-            tzid: Some(start.into()),
-            end_tzid: Some(end.into()),
-            ..exception_moved_to_thursday()
-        };
-        let only_utc = ServerTimeZones::new(["UTC"]);
-        for (what, edit, server_zones, wire, returned) in [
-            (
-                "both zones",
-                in_zones("Europe/Berlin", "America/New_York"),
-                None,
-                Some(("W. Europe Standard Time", "Eastern Standard Time")),
-                (Some("Europe/Berlin"), Some("America/New_York")),
-            ),
-            (
-                "a zone Exchange cannot store",
-                in_zones("Antarctica/Troll", "Antarctica/Troll"),
-                None,
-                None,
-                (None, None),
-            ),
-            (
-                "zones the server does not list",
-                in_zones("Europe/Berlin", "America/New_York"),
-                Some(&only_utc),
-                None,
-                (None, None),
-            ),
-            (
-                "no zone",
-                exception_moved_to_thursday(),
-                None,
-                None,
-                (None, None),
-            ),
-        ] {
-            let mut server = Server::new_async().await;
-            let requests =
-                refuse_exception_update(&mut server, "ErrorOccurrenceCrossingBoundary").await;
-            let updated = update_event(&client_for(&server), &edit, server_zones)
-                .await
-                .expect(what);
+            let err = update_event(&client_for(&server), &edit, None).await;
+            let core = crate::to_core_error_for_tests(err.unwrap_err());
+            let refusal = Some(cal_core::WriteRefusal::OccurrenceCrossesNeighbour);
+            assert_eq!(core.refusal(), refusal, "{core:?}");
+            assert!(core.never_landed());
+            assert!(core.message().contains(code), "{core:?}");
             let requests = requests.lock().unwrap();
-            assert!(
-                !requests[2].contains("TimeZone"),
-                "{what}: the refused update named no zone: {}",
-                requests[2]
-            );
-            let create = &requests[3];
-            assert!(create.contains("CreateItem"), "{what}: {create}");
-            match wire {
-                Some((start, end)) => {
-                    assert!(
-                        create.contains(&format!(r#"<t:StartTimeZone Id="{start}"/>"#)),
-                        "{what}: {create}"
-                    );
-                    assert!(
-                        create.contains(&format!(r#"<t:EndTimeZone Id="{end}"/>"#)),
-                        "{what}: {create}"
-                    );
-                }
-                None => assert!(!create.contains("TimeZone"), "{what}: {create}"),
+            let asked = ["GetItem", "GetItem", "UpdateItem"];
+            assert_eq!(requests.len(), asked.len(), "{requests:?}");
+            for (body, asked) in requests.iter().zip(asked) {
+                assert!(body.contains(asked), "{body}");
             }
-            assert_eq!(
-                (updated.tzid.as_deref(), updated.end_tzid.as_deref()),
-                returned,
-                "{what}"
-            );
-        }
-    }
-
-    /// The single stands, and the server kept the exception beside it: the host is told to
-    /// delete that. An error would have it detach another single.
-    #[tokio::test]
-    async fn a_detached_exception_whose_delete_fails_says_that_it_is_still_there() {
-        for (code, deletion) in [
-            ("ErrorServerBusy", OriginalDeletion::Busy),
-            ("ErrorInternalServerError", OriginalDeletion::Failed),
-        ] {
-            let mut server = Server::new_async().await;
-            let requests = refuse_exception_update_and_delete(
-                &mut server,
-                "ErrorOccurrenceCrossingBoundary",
-                code,
-            )
-            .await;
-
-            let moved = exception_moved_to_thursday();
-            let single = update_event(&client_for(&server), &moved, None)
-                .await
-                .expect(code);
-
-            assert_ne!(single.id, moved.id);
-            let left = single.original_left_in.expect(code);
-            assert_eq!(left.container, moved.calendar_id);
-            assert_eq!(left.deletion, deletion, "{code}");
-            let requests = requests.lock().unwrap();
-            assert!(requests[3].contains("CreateItem"), "the single was created");
-            assert!(
-                requests[4].contains("DeleteItem"),
-                "and the exception's delete sent"
-            );
         }
     }
 
@@ -4980,7 +4788,7 @@ mod tests {
             send_invitations: false,
             truncate_tail_overrides: false,
             accepts_exception_loss: false,
-            occurrence_shift_minutes: None,
+            moved_occurrences: Vec::new(),
             deletions_not_restored: Vec::new(),
             deletions_left: Vec::new(),
             last_look_error: None,
@@ -5451,84 +5259,6 @@ mod tests {
         }
     }
 
-    /// An exception Exchange will not move is created again as a single. What
-    /// the user did not touch comes from the occurrence's own copy, not from a
-    /// row that inherited the series' (decision 106).
-    #[tokio::test]
-    async fn a_detached_occurrence_takes_what_the_user_did_not_touch_from_its_own_copy() {
-        use cal_core::event_diff::EventField;
-        let mut server = Server::new_async().await;
-        let requests =
-            refuse_exception_update(&mut server, "ErrorOccurrenceCrossingBoundary").await;
-
-        let edit = Event {
-            title: "The series' title".into(),
-            keep_fields: vec![
-                EventField::Title,
-                EventField::Description,
-                EventField::Location,
-                EventField::Reminders,
-            ],
-            ..exception_moved_to_thursday()
-        };
-        update_event(&client_for(&server), &edit, None)
-            .await
-            .expect("detached");
-
-        let requests = requests.lock().unwrap();
-        let update = &requests[2];
-        assert!(!update.contains("item:Subject"), "{update}");
-        let create = &requests[3];
-        assert!(create.contains("CreateItem"), "{create}");
-        assert!(
-            create.contains("<t:Subject>Original</t:Subject>"),
-            "{create}"
-        );
-        assert!(!create.contains("The series' title"), "{create}");
-        assert!(
-            create.contains("2026-10-22T09:00:00Z"),
-            "the slot is the edit's: {create}"
-        );
-    }
-
-    /// The diff belongs to the update path alone. An exception Exchange will
-    /// not move is CREATED elsewhere, and a create writes everything it has —
-    /// there is nothing on the server yet to compare with.
-    #[tokio::test]
-    async fn a_detached_exception_still_writes_every_field() {
-        let mut server = Server::new_async().await;
-        let requests =
-            refuse_exception_update(&mut server, "ErrorOccurrenceCrossingBoundary").await;
-
-        let edit = Event {
-            location: Some("Room 5".into()),
-            reminders: vec![cal_core::Reminder {
-                kind: cal_core::ReminderKind::Relative { minutes_before: 15 },
-                sound: None,
-            }],
-            ..exception_moved_to_thursday()
-        };
-        update_event(&client_for(&server), &edit, None)
-            .await
-            .expect("detached");
-
-        let requests = requests.lock().unwrap();
-        let create = &requests[3];
-        assert!(create.contains("CreateItem"), "{create}");
-        assert!(
-            create.contains("<t:Location>Room 5</t:Location>"),
-            "{create}"
-        );
-        assert!(
-            create.contains("<t:ReminderIsSet>true</t:ReminderIsSet>"),
-            "{create}",
-        );
-        assert!(
-            create.contains("<t:ReminderMinutesBeforeStart>15</t:ReminderMinutesBeforeStart>"),
-            "{create}",
-        );
-    }
-
     #[tokio::test]
     async fn add_event_exdate_targets_occurrence_directly_no_master_lookup() {
         // A single mock matching the delete envelope is enough — if
@@ -5674,6 +5404,186 @@ mod tests {
     /// A `GetItemResponse` for one occurrence with its own item id.
     fn occurrence_with_id(id: &str, start_iso: &str) -> String {
         occurrence_get_response(start_iso).replace(r#"Id="OCC""#, &format!(r#"Id="{id}""#))
+    }
+
+    /// The 07-20 occurrence of the weekly series, as the host sends it before anybody
+    /// changed it: it skips no series, and names no version.
+    fn first_change() -> Event {
+        Event {
+            id: crate::mapping::encode_override_event_id("M:MASTER|CK", slot_of_third()),
+            title: "Weekly".into(),
+            start: slot_of_third(),
+            end: "2026-07-20T09:30:00Z".parse().unwrap(),
+            tzid: Some("Europe/Berlin".into()),
+            end_tzid: Some("Europe/Berlin".into()),
+            etag: None,
+            ..exception_moved_to_thursday()
+        }
+    }
+
+    fn slot_of_third() -> DateTime<Utc> {
+        "2026-07-20T09:00:00Z".parse().unwrap()
+    }
+
+    /// Answers the weekly series with `third` as its third occurrence, which stands as
+    /// `OCC-3` in Room 2 with an agenda, and its update with `update`. Every request.
+    async fn weekly_with(
+        server: &mut Server,
+        master: String,
+        third: String,
+        update: String,
+    ) -> std::sync::Arc<std::sync::Mutex<Vec<String>>> {
+        use std::sync::{Arc, Mutex};
+        let own = "<t:Subject>Weekly</t:Subject><t:Body BodyType=\"Text\">Agenda</t:Body>\
+                   <t:Location>Room 2</t:Location><t:Start>2026-07-20T09:00:00Z</t:Start>\
+                   <t:End>2026-07-20T09:30:00Z</t:End>";
+        let copy = occurrence_with_id("OCC-3", "2026-07-20T09:00:00Z");
+        let times = "<t:Start>2026-07-20T09:00:00Z</t:Start>\n        \
+                     <t:End>2026-07-20T09:00:00Z</t:End>";
+        assert!(copy.contains(times));
+        let copy = copy.replace(times, own);
+        let update = update.replace("ITEM-ID", "OCC-3");
+        let requests = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen = Arc::clone(&requests);
+        let answer = move |body: &str| {
+            let has = |what: &str| body.contains(what);
+            match () {
+                () if has("UpdateItem") => update.clone(),
+                () if has(r#"Id="OCC-3""#) => copy.clone(),
+                () if has(r#"InstanceIndex="2""#) => {
+                    occurrence_with_id("OCC-2", "2026-07-13T09:00:00Z")
+                }
+                () if has(r#"InstanceIndex="3""#) => third.clone(),
+                () if has(r#"InstanceIndex="4""#) => {
+                    occurrence_with_id("OCC-4", "2026-07-27T09:00:00Z")
+                }
+                () => master.clone(),
+            }
+        };
+        server
+            .mock("POST", "/")
+            .with_status(200)
+            .with_body_from_request(move |request| {
+                let body = request.utf8_lossy_body().unwrap().into_owned();
+                let answer = answer(&body);
+                seen.lock().unwrap().push(body);
+                answer.into_bytes()
+            })
+            .create_async()
+            .await;
+        requests
+    }
+
+    fn third_stands() -> String {
+        occurrence_with_id("OCC-3", "2026-07-20T09:00:00Z")
+    }
+
+    /// The first change of an occurrence goes to its own item and stays in its series (79b):
+    /// never to the master, and only what was changed. What was taken away is set empty, as
+    /// the series' would show otherwise.
+    #[tokio::test]
+    async fn the_first_change_of_an_occurrence_makes_an_exception_of_it() {
+        let mut server = Server::new_async().await;
+        let (master, written) = (master_weekly_response(), update_answer("OCK-2"));
+        let requests = weekly_with(&mut server, master, third_stands(), written).await;
+        let edit = Event {
+            title: "Retro".into(),
+            attendees: vec!["bob@example.com".into()],
+            send_invitations: true,
+            keep_fields: vec![cal_core::event_diff::EventField::Start],
+            ..first_change()
+        };
+        let saved = update_event(&client_for(&server), &edit, None)
+            .await
+            .unwrap();
+        assert_eq!(saved.id, edit.id, "it is named as before");
+        assert_eq!(saved.etag.as_deref(), Some("OCK-2"));
+
+        let requests = requests.lock().unwrap();
+        let written = |body: &&String| !body.contains("GetItem");
+        let writes: Vec<_> = requests.iter().filter(written).collect();
+        let [update] = writes[..] else {
+            panic!("{requests:?}")
+        };
+        assert!(
+            update.contains(r#"<t:ItemId Id="OCC-3" ChangeKey="OCK"/>"#),
+            "{update}"
+        );
+        for has in [
+            "<t:Subject>Retro</t:Subject>",
+            r#"<t:Body BodyType="Text"></t:Body>"#,
+            "<t:Location></t:Location>",
+            r#"ConflictResolution="NeverOverwrite""#,
+            "SendToAllAndSaveCopy",
+        ] {
+            assert!(update.contains(has), "{has}: {update}");
+        }
+        for not in ["calendar:Start", "TimeZone", "DeleteItemField", "MASTER"] {
+            assert!(!update.contains(not), "{not}: {update}");
+        }
+    }
+
+    /// A description that is missing may only not have been loaded: it stays where nothing
+    /// says what the edit left alone.
+    #[tokio::test]
+    async fn a_description_that_was_not_loaded_stays() {
+        let mut server = Server::new_async().await;
+        let (master, written) = (master_weekly_response(), update_answer("OCK-2"));
+        let requests = weekly_with(&mut server, master, third_stands(), written).await;
+        let edit = Event {
+            title: "Retro".into(),
+            ..first_change()
+        };
+        update_event(&client_for(&server), &edit, None)
+            .await
+            .unwrap();
+        let requests = requests.lock().unwrap();
+        let update = requests.iter().find(|body| body.contains("UpdateItem"));
+        let update = update.unwrap();
+        assert!(update.contains("<t:Subject>Retro</t:Subject>"), "{update}");
+        assert!(!update.contains("item:Body"), "{update}");
+    }
+
+    /// An occurrence its series does not have any more is written nowhere else.
+    #[tokio::test]
+    async fn an_occurrence_its_series_does_not_have_is_not_written() {
+        let gone = "</t:Recurrence><t:DeletedOccurrences><t:DeletedOccurrence>\
+                    <t:Start>2026-07-20T09:00:00Z</t:Start></t:DeletedOccurrence>\
+                    </t:DeletedOccurrences>";
+        let without = master_weekly_response().replace("</t:Recurrence>", gone);
+        let elsewhere = occurrence_with_id("OCC-9", "2026-07-22T09:00:00Z");
+        for (what, master, third) in [
+            ("gone", without, read_fault(DELETED_OCCURRENCE)),
+            ("no-occurrence", master_weekly_response(), elsewhere),
+            (
+                "busy",
+                master_weekly_response(),
+                read_fault("ErrorServerBusy"),
+            ),
+        ] {
+            let mut server = Server::new_async().await;
+            let written = update_answer("OCK-2");
+            let requests = weekly_with(&mut server, master, third, written).await;
+            let edit = Event {
+                title: "Retro".into(),
+                ..first_change()
+            };
+            let err = update_event(&client_for(&server), &edit, None).await;
+            let core = crate::to_core_error_for_tests(err.unwrap_err());
+            match what {
+                "gone" => assert!(matches!(core, cal_core::Error::NotFound(_)), "{core:?}"),
+                "busy" => assert!(core.busy().is_some(), "{core:?}"),
+                _ => {
+                    let refusal = Some(cal_core::WriteRefusal::OccurrenceNotWritable);
+                    assert_eq!(core.refusal(), refusal, "{core:?}");
+                    assert!(core.message().contains(what), "{core:?}");
+                    assert!(core.never_landed());
+                }
+            }
+            let requests = requests.lock().unwrap();
+            let reads = requests.iter().all(|body| body.contains("GetItem"));
+            assert!(reads, "{what}: {requests:?}");
+        }
     }
 
     /// One occurrence declined is that occurrence's own item: the response

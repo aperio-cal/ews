@@ -163,16 +163,9 @@ pub fn to_calendar(folder: ParsedFolder, read_only: bool) -> Calendar {
         supports_event_color: false,
         always_notifies_attendees: false,
         invitations_reply_only: false,
-        // FALSE for now, and not because Exchange cannot: `UpdateItem` against
-        // an `OccurrenceItemId` makes an exception of any occurrence. But
-        // `resolve_override_target` looks a `::rid::` id up among the
-        // `ModifiedOccurrences` ONLY, so an occurrence nobody has changed yet
-        // is "no longer an exception in the series" and the write is refused.
-        // Declaring the capability before that path exists would promise a
-        // write this adapter cannot address (79b; the index machinery is next
-        // door in `delete_series_occurrence`, verified per index against the
-        // server, and TODO says so).
-        stores_occurrence_exceptions: false,
+        // `UpdateItem` against an occurrence's own item makes an exception of
+        // it (79b), which `resolve_override_target` finds by its slot.
+        stores_occurrence_exceptions: true,
         // The editors name it: "Invitation by Exchange" (E5).
         notifier_name: Some("Exchange".into()),
         // A meeting saved with `SendToNone` keeps its attendees and nobody is
@@ -1914,7 +1907,7 @@ pub fn to_event(item: ParsedItem, calendar_id: &str) -> EwsResult<Event> {
         send_invitations: false,
         truncate_tail_overrides: false,
         accepts_exception_loss: false,
-        occurrence_shift_minutes: None,
+        moved_occurrences: Vec::new(),
         deletions_not_restored: Vec::new(),
         deletions_left: Vec::new(),
         last_look_error: None,
@@ -2752,7 +2745,18 @@ pub(crate) fn plan_update_in<D: TimeZone>(
     if touches(EventField::Title) {
         push_set_string(&mut set, "item:Subject", "Subject", &event.title);
     }
-    // Body is SET when present, but NEVER deleted. `SyncFolderItems`
+    // What an occurrence does not hold shows its series': a field taken away
+    // there is set empty. Its description only where the edit is known to have
+    // done that (`keep_fields` names what it left alone), as one that was not
+    // loaded yet looks the same.
+    let holds_text = |own: &Event| {
+        let text = own.description.as_deref();
+        text.is_some_and(|text| !text.trim().is_empty())
+    };
+    let takes_text_away = target == EventIdKind::Exception
+        && !event.keep_fields.is_empty()
+        && before.is_some_and(holds_text);
+    // Any other Body is SET when present, but NEVER deleted. `SyncFolderItems`
     // doesn't return `<t:Body>`, so the description is loaded lazily
     // via the GetItem enrichment fan-out — and the grid drag-move
     // path edits the cached row directly. If enrichment hasn't run
@@ -2765,6 +2769,8 @@ pub(crate) fn plan_update_in<D: TimeZone>(
     if touches(EventField::Description) {
         if let Some(desc) = event.description.as_deref().filter(|s| !s.is_empty()) {
             push_set_body(&mut set, desc);
+        } else if takes_text_away {
+            push_set_body(&mut set, "");
         }
     }
     // The location is the second half of the round-5 defect: an unchanged one
@@ -2774,6 +2780,9 @@ pub(crate) fn plan_update_in<D: TimeZone>(
         match event.location.as_deref().filter(|s| !s.is_empty()) {
             Some(loc) => {
                 push_set_string(&mut set, "calendar:Location", "Location", loc);
+            }
+            None if target == EventIdKind::Exception => {
+                push_set_string(&mut set, "calendar:Location", "Location", "");
             }
             None => {
                 del.push_str(delete_item_field_xml("calendar:Location").as_str());
@@ -6026,7 +6035,7 @@ mod tests {
             send_invitations: false,
             truncate_tail_overrides: false,
             accepts_exception_loss: false,
-            occurrence_shift_minutes: None,
+            moved_occurrences: Vec::new(),
             deletions_not_restored: Vec::new(),
             deletions_left: Vec::new(),
             last_look_error: None,
@@ -6275,7 +6284,7 @@ mod tests {
             send_invitations: false,
             truncate_tail_overrides: false,
             accepts_exception_loss: false,
-            occurrence_shift_minutes: None,
+            moved_occurrences: Vec::new(),
             deletions_not_restored: Vec::new(),
             deletions_left: Vec::new(),
             last_look_error: None,
@@ -6647,7 +6656,7 @@ mod tests {
             send_invitations: false,
             truncate_tail_overrides: false,
             accepts_exception_loss: false,
-            occurrence_shift_minutes: None,
+            moved_occurrences: Vec::new(),
             deletions_not_restored: Vec::new(),
             deletions_left: Vec::new(),
             last_look_error: None,
@@ -7138,6 +7147,15 @@ mod tests {
                             && cal_core::series_clock_zone(before.series_zone()).is_some()
                             && cal_core::series_clock_zone(edit.series_zone()).is_none();
                         for block in with {
+                            // The sixth exception, on purpose: a description
+                            // taken away from an occurrence, which only its own
+                            // copy and what the edit left alone can tell from
+                            // one that was not loaded.
+                            let empties_text = block.contains(r#"FieldURI="item:Body""#)
+                                && edit.description.is_none();
+                            if empties_text && kind == EventIdKind::Exception && !keep.is_empty() {
+                                continue;
+                            }
                             // The fifth exception, on purpose: Exchange's own
                             // UTC zone, which only the server's copy can ask
                             // for — it says the series repeated on a zone the
@@ -7982,12 +8000,13 @@ mod tests {
             recurrence: None,
             ..zoned_master(None)
         };
-        let (_, del) =
+        let (set, del) =
             event_to_update_field_xml_on(&override_edit, None, None, EventIdKind::Exception)
                 .unwrap();
-        assert!(!del.contains("calendar:Recurrence"), "{del}");
-        // Without a copy to compare with, an absent location is still cleared.
-        assert!(del.contains(r#"FieldURI="calendar:Location""#), "{del}");
+        // Without a copy to compare with, an absent location is still cleared:
+        // set empty, as the series' would show otherwise.
+        assert_eq!(del, "");
+        assert!(set.contains("<t:Location></t:Location>"), "{set}");
         // With one, it is not touched at all: it never differed (58a). This
         // half is the round-5 defect; the rule half above is round 3's.
         let (set, del) = event_to_update_field_xml_on(
@@ -10866,8 +10885,8 @@ mod tests {
 
     /// An appointment made in Outlook: Exchange lists its organizer, the
     /// mailbox itself, as the only attendee (live round 4, D6-D8). It has no
-    /// invitees, so an update writes no attendee list and a detach creates a
-    /// plain appointment, not a meeting.
+    /// invitees, so an update writes no attendee list and a copy is a plain
+    /// appointment, not a meeting.
     #[test]
     fn an_outlook_appointment_has_no_invitees() {
         let mut item = ParsedItem {
